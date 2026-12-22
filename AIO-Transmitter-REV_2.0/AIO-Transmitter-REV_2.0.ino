@@ -1,5 +1,5 @@
 // =============================================================================
-// AIO-Transmitter — StrawberryOS Integration
+// AIO-Transmitter REV 2.0 — StrawberryOS Integration
 // ESP32-C6 based wireless transmitter with embedded StrawberryOS apps
 // =============================================================================
 
@@ -12,6 +12,8 @@
 #include <WiFiUdp.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <WebSocketsClient.h>
 #include <Preferences.h>
 #include "time.h"
 #include <LittleFS.h>
@@ -20,10 +22,24 @@
 #include <esp_wifi.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <freertos/semphr.h>
-#include <BleCompositeHID.h>
-#include <KeyboardDevice.h>
-#include <MouseDevice.h>
+#include "BleRemote.h"
+
+// Groq API key + model. Kept out of the repo — see ai_config.example.h.
+#if __has_include("ai_config.h")
+  #include "ai_config.h"
+#else
+  #error "Missing ai_config.h - copy ai_config.example.h to ai_config.h and add your Groq API key."
+#endif
+
+// Discord bot token (gitignored) and the public root certificates used to verify Discord's TLS.
+#if __has_include("discord_config.h")
+  #include "discord_config.h"
+#else
+  #error "Missing discord_config.h - copy discord_config.example.h to discord_config.h and add your bot token."
+#endif
+#include "discord_roots.h"
 
 // =============================================================================
 // PACKET IDS — ESP_NOW
@@ -149,7 +165,28 @@ static const uint8_t PROGMEM bt_bmp[] = {
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// -----------------------------------------------------------------------------
+// I2C CLOCKS + FRAME RATE
+// -----------------------------------------------------------------------------
+// The SSD1306 and MCP23017 share one bus but want different clocks: a 1KB frame
+// push needs ~1MHz to fit inside a 60Hz frame, while the MCP23017 misbehaves
+// above 400kHz. Adafruit_SSD1306 sets the bus clock itself around every
+// display() call — clkDuring before the transfer, clkAfter once it's done — so
+// handing it both values gives each device its own clock with no manual juggling.
+// Its defaults are 400kHz / 100kHz, i.e. the bus used to be dropped to 100kHz
+// after every frame, and the MCP reads ran at that.
+#define I2C_DISPLAY_HZ    1000000UL   // SSD1306 frame pushes (the core caps I2C at 1MHz)
+#define I2C_BUS_HZ         400000UL   // MCP23017, IP5306 — everything that isn't a frame push
+#define FRAME_HZ           60
+#define FRAME_INTERVAL_US  (1000000UL / FRAME_HZ)
+// Per-frame motion steps (slide animations, scroll easing) were tuned at 30Hz.
+// Dividing them by this keeps the same on-screen speed at a higher frame rate —
+// smoother, not faster.
+#define MOTION_DIV         (FRAME_HZ / 30)
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET,
+                         I2C_DISPLAY_HZ, I2C_BUS_HZ);
 
 // -----------------------------------------------------------------------------
 // MCP23017 CONFIGURATION
@@ -172,44 +209,54 @@ uint16_t mcpStable = 0xFFFF;              // 1 = released (pull-up), 0 = pressed
 unsigned long mcpBitChangeTime[16] = {0};
 const unsigned long MCP_DEBOUNCE_MS = 15;
 
-// MCP23017 Pin Mappings — Port A
-#define DPAD_1_UP       0   // GPA0
-#define DPAD_1_RIGHT    1   // GPA1
-#define DPAD_1_CENTER   2   // GPA2
-#define SYS_RIGHT       3   // GPA3
-#define DPAD_1_DOWN     4   // GPA4
-#define SYS_LEFT        5   // GPA5
-#define ANALOG_2_UP     6   // GPA6
-#define ANALOG_1_DOWN   7   // GPA7
+// MCP23017 Pin Mappings (REV 2.0) — Port A
+// DPAD_1 = left pad (LL/LU/LC/LD/LR), DPAD_2 = right pad (RL/RU/RC/RD/RR),
+// ANALOG_1 = left analog pair, ANALOG_2 = right analog pair.
+#define DPAD_2_LEFT     0   // GPA0  RL
+#define DPAD_1_RIGHT    1   // GPA1  LR
+#define DPAD_1_DOWN     2   // GPA2  LD
+#define DPAD_1_CENTER   3   // GPA3  LC
+#define DPAD_1_UP       4   // GPA4  LU
+#define DPAD_1_LEFT     5   // GPA5  LL
+#define ANALOG_1_DOWN   6   // GPA6  left bottom
+#define ANALOG_1_UP     7   // GPA7  left top
 
-// MCP23017 Pin Mappings — Port B
-#define DPAD_2_UP       8   // GPB0
-#define DPAD_2_RIGHT    9   // GPB1
-#define DPAD_2_CENTER   10  // GPB2
-#define ANALOG_1_UP     11  // GPB3
-#define ANALOG_2_DOWN   12  // GPB4
-#define DPAD_2_DOWN     13  // GPB5
-#define DPAD_1_LEFT     14  // GPB6
-#define DPAD_2_LEFT     15  // GPB7
+// MCP23017 Pin Mappings (REV 2.0) — Port B
+#define DPAD_2_UP       8   // GPB0  RU
+#define DPAD_2_CENTER   9   // GPB1  RC
+#define DPAD_2_DOWN     10  // GPB2  RD
+#define DPAD_2_RIGHT    11  // GPB3  RR
+#define ANALOG_2_UP     12  // GPB4  right top
+#define ANALOG_2_DOWN   13  // GPB5  right bottom
+#define SYS_LEFT        14  // GPB6
+#define SYS_RIGHT       15  // GPB7
 
 // -----------------------------------------------------------------------------
 // ESP32-C6 NATIVE PIN MAPPINGS
 // -----------------------------------------------------------------------------
-#define PIN_BATTERY     0
-#define PIN_USB_SENSE   1
-#define PIN_BUZZER      2
-// SYS_CENTRE was GPIO3 on the original ESP32 WROOM test rig, and separately
-// gained a "Power Button" (GPIO21) during the C6 port instead of being moved
-// to the real button's actual pin — leaving two names for the same physical
-// button. Consolidated onto the real, wired GPIO: short press
+#define PIN_BATTERY     2    // ADC1: BAT -> GND divider, 10k top / 10k bottom
+#define PIN_USB_SENSE   6    // ADC1: VBUS -> GND divider, 10k top / 10k bottom
+#define PIN_BUZZER      23   // passive MLT-8530, switched by a MOSFET
+#define PIN_LED         0    // status LED (not driven by anything yet)
+// SYS_CENTRE is the POWER_ON button. It was GPIO3 on the original ESP32 WROOM
+// test rig and GPIO21 on an earlier board — outside the C6's wake-capable GPIO0-7 range,
+// which only allowed light sleep. On REV 2.0 it sits on IO1, a real
+// RTC/LP GPIO, so it can wake the chip from deep sleep. Short press
 // confirms/selects (or wakes from sleep); held ~1s during an active session
-// terminates it; held 3s from Home/Apps Menu opens the shutdown confirm; also
-// the deep/light-sleep wake source.
-#define SYS_CENTRE      21
-#define PIN_SDA         22   // XIAO ESP32-C6 silkscreen D4/SDA
-#define PIN_SCL         23   // XIAO ESP32-C6 silkscreen D5/SCL
+// terminates it; held 3s from Home/Apps Menu opens the shutdown confirm.
+#define SYS_CENTRE      1
+#define PIN_SDA         4
+#define PIN_SCL         5
 #define PIN_INTA        17
 #define PIN_INTB        19
+
+// -----------------------------------------------------------------------------
+// IP5306 POWER MANAGEMENT (I2C variant) — see ip5306KeepAlive()
+// -----------------------------------------------------------------------------
+#define IP5306_ADDR          0x75      // 7-bit address (the vendor doc quotes the 8-bit form, 0xEA)
+#define IP5306_REG_SYS_CTL0  0x00
+#define IP5306_BOOST_EN      (1 << 5)  // Boost output enabled
+#define IP5306_KEEP_ON       (1 << 1)  // Boost stays on at light load, so it doesn't shut down
 
 // =============================================================================
 // SCREEN STATE ENUM
@@ -242,10 +289,37 @@ enum ScreenState {
   SCREEN_CALCULATOR,
   SCREEN_CALCULATOR_SCI,
 
+  // AI Chatbot
+  SCREEN_AI_NOWIFI,
+  SCREEN_AI_CHAT,
+
+  // Security (PIN lock) — kept out of the SCREEN_TX_* range below, which the
+  // sleep-inhibit check compares against.
+  SCREEN_PIN_ENTRY,
+  SCREEN_SECURITY_MENU,
+  SCREEN_SECURITY_CONFIRM,
+
+  // Dino Game
+  SCREEN_DINO,
+
+  // Battery app (Battery.ino)
+  SCREEN_BATTERY,
+  SCREEN_BATTERY_INDICATOR,
+
+  // Discord
+  SCREEN_DISCORD_NOWIFI,
+  SCREEN_DISCORD_LIST,
+  SCREEN_DISCORD_ADD,
+  SCREEN_DISCORD_DELETE,
+  SCREEN_DISCORD_CHAT,
+  SCREEN_DC_NOTIFY,           // "You have a notification from X in Discord" pop-up
+
   // Settings (entered from PAGE_OPTIONS)
   SCREEN_SETTINGS_MENU,
   SCREEN_SETTINGS_FREQ,
   SCREEN_SETTINGS_MANAGE_WIFI,
+  SCREEN_SETTINGS_SLEEP,
+  SCREEN_SETTINGS_POWER,
 
   // Transmitter Screens
   SCREEN_TX_MENU,
@@ -362,7 +436,7 @@ int txPendingMode = 0;        // 1 = ESP_NOW, 2 = SMART_CONNECT (mode to start a
 // Power button (SYS_CENTRE) long-press -> shutdown confirm
 unsigned long powerBtnPressStart = 0;   // 0 = not currently held
 bool powerBtnLongPressHandled = false;  // gates re-trigger while still held past 3s
-bool powerBtnWaitingRelease = false;    // true right after a light-sleep wake — the
+bool powerBtnWaitingRelease = false;    // true right after a deep-sleep wake — the
                                          // wake press must be fully released before
                                          // it can start counting toward a fresh 3s
                                          // long-press again (otherwise a wake press
@@ -406,13 +480,8 @@ bool udpBroadcast   = true;
 bool udpSessionActive = false;
 bool bleSessionActive = false;
 
-// ---- BLE HID (NimBLE-based, via the installed ESP32-BLE-CompositeHID lib —
-// the classic Bluedroid-based BleKeyboard/BleMouse libs don't work on C6,
-// this one targets NimBLE specifically for exactly that reason) ----
-BleCompositeHID bleHid("AIO-Transmitter", "AIO-TX", 100);
-KeyboardDevice* bleKeyboard = nullptr;
-MouseDevice* bleMouse = nullptr;
-const int8_t BLE_CURSOR_STEP = 6; // pixels per loop iteration while a DPAD1 direction is held
+// ---- BLE HID, written directly on NimBLE-Arduino (BleRemote.h) ----
+BleRemote bleRemote;   // TV remote + mouse; the link stays up after leaving the BLE screen
 
 unsigned long udpNoWifiStart = 0;
 unsigned long lastUdpSend = 0;
@@ -420,10 +489,30 @@ unsigned long lastUdpSend = 0;
 // =============================================================================
 // GLOBAL STATE — SETTINGS
 // =============================================================================
-const int NUM_SETTINGS_ITEMS = 5;
+const int NUM_SETTINGS_ITEMS = 7;
 const char* settingsItems[NUM_SETTINGS_ITEMS] = {
-  "WiFi UDP Freq", "ESP NOW Freq", "S-CONNECT Freq", "Device Name", "Manage WiFi"
+  "WiFi UDP Freq", "ESP NOW Freq", "S-CONNECT Freq", "Device Name", "Manage WiFi", "Sleep Time", "Power Mode"
 };
+
+// Power mode (saved in NVS).
+//  BALANCED: after BALANCED_IDLE_MS with no activity the board deep-sleeps. Every BALANCED_CHECK_SEC it wakes
+//            with the display off, checks Discord for unread messages as fast as it can (see PowerMode.ino),
+//            rings the buzzer for anything new and goes back to sleep. A button press during that check
+//            restarts into a normal boot. The power button wakes it from sleep as always.
+//  POWER:    never deep-sleeps by itself (only the display turns off after the Sleep Time).
+const int POWER_BALANCED = 0, POWER_FULL = 1;
+const unsigned long BALANCED_IDLE_MS = 120000UL;     // 2 min of complete inactivity
+const uint64_t      BALANCED_CHECK_SEC = 600ULL;     // wake every 10 min
+int  powerMode      = POWER_FULL;                    // default keeps today's behaviour; pick Balanced in Settings
+int  powerEditFocus = 0;                             // -1 = Back, 0 = Balanced, 1 = Power
+bool sleepWithTimer = false;                         // set just before enterDeepSleep(): also arm the 10 min wake
+bool pmBgActive     = false;                         // this boot is a background Discord check, not a normal boot
+
+// Seconds of inactivity before the display turns off (user-set, 5-60 s, saved in NVS).
+const int SLEEP_SEC_MIN = 5, SLEEP_SEC_MAX = 60;
+int displaySleepSec  = 10;
+int sleepEditValue   = 10;   // value being edited on SCREEN_SETTINGS_SLEEP
+int sleepEditFocus   = 0;    // -1 = Back, 0 = the value
 int settingsMenuIndex  = 0;
 int settingsMenuScroll = 0;
 
@@ -481,14 +570,15 @@ bool buttonJustPressed[5] = {false,false,false,false,false};
 // frame from inside drawTxControl(), which was causing animation stutter.
 // dpad2States[0]=UP [1]=DOWN [2]=LEFT [3]=RIGHT [4]=CENTER
 bool dpad2States[5] = {false,false,false,false,false};
-bool lastDpad2States[5] = {false,false,false,false,false}; // edge detection for BLE arrow-key mode
 
 // =============================================================================
 // GLOBAL STATE — APPS MENU
 // =============================================================================
-// Apps: 0=Stopwatch, 1=Timer, 2=WiFi, 3=Calculator, 4=Exit to Boot
-const int NUM_APP_ITEMS = 5;
-const char* appItems[NUM_APP_ITEMS] = {"Stopwatch", "Timer", "WiFi", "Calculator", "Exit to Boot"};
+// Apps: 0=Stopwatch, 1=Timer, 2=WiFi, 3=Calculator, 4=AI Chatbot, 5=Discord,
+//       6=Dino Game, 7=Security, 8=Exit to Boot
+const int NUM_APP_ITEMS = 10;
+const char* appItems[NUM_APP_ITEMS] = {"Stopwatch", "Timer", "WiFi", "Calculator", "AI Chatbot",
+                                       "Discord", "Dino Game", "Security", "Battery", "Exit to Boot"};
 int appMenuIndex = 0;
 int appMenuScroll = 0;
 
@@ -523,6 +613,7 @@ int tmRingPhase = 0;
 // =============================================================================
 enum KBMode { KB_LOWER, KB_UPPER, KB_SYMBOL };
 KBMode currentKBMode = KB_LOWER;
+bool kbShiftOnce = false;   // keyboard opened on an automatic first capital: reverts to lowercase after one character
 int kbCursorRow = 0, kbCursorCol = 0;
 String kbInputBuffer = "";
 int kbTextCursor   = 0;
@@ -595,7 +686,11 @@ const int MAX_FORBIDDEN_NETS = 5;
 String forbiddenSSIDs[MAX_FORBIDDEN_NETS];
 int forbiddenCount = 0;
 
-const char* ntpServer         = "pool.ntp.org";
+// Time servers, in the order they're tried. Cloudflare and Google run anycast time services (a nearby
+// node answers in tens of ms, from India too) and are about as dependable as NTP gets; the pool entries
+// are the fallback. Used by both the background sync (ntpSyncNow) and the system SNTP client.
+const char* const NTP_SERVERS[] = { "time.cloudflare.com", "time.google.com", "in.pool.ntp.org", "pool.ntp.org" };
+const int NTP_SERVER_COUNT = 4;
 const long  gmtOffset_sec     = 19800;  // IST = UTC+5:30
 const int   daylightOffset_sec = 0;
 
@@ -625,8 +720,53 @@ const char* calcGrid[5][4] = {
 };
 
 // =============================================================================
+// GLOBAL STATE — AI CHATBOT
+// =============================================================================
+// Transcript lives in plain globals, which is exactly the required lifetime:
+// leaving the app and coming back keeps the thread, a reboot wipes it.
+struct AiMsg { bool fromUser; String text; };
+const int AI_MAX_MSGS = 16;   // ring buffer; oldest drops off the top
+const int AI_CTX_MSGS = 8;    // how many turns get resent as context
+AiMsg aiMsgs[AI_MAX_MSGS];
+int  aiMsgCount = 0;
+
+// Layout: header 0-12, transcript 13-48, input row 49-62.
+// AI_VIEW_H is an exact multiple of AI_LINE_H (4 lines at y=14,23,32,41) so a
+// rendered line always sits fully inside the window — that lets the renderer
+// clip whole lines instead of masking overflow with black rects, which would
+// erase the other screen during a slide animation.
+const int AI_LINE_H     = 9;
+const int AI_VIEW_TOP   = 14;
+const int AI_VIEW_H     = 36;   // 14..49, 4 lines
+const int AI_WRAP_CHARS = 20;   // 6px glyphs, leaving room for the focus border
+
+// aiFocus: -1 = "<--", 0 = message area, 1 = input box, 2 = SEND
+int  aiFocus       = 1;
+bool aiScrollMode  = false;   // center on the message area toggles this
+int  aiScroll      = 0;       // pixel scroll offset within the transcript
+String aiInputText = "";
+
+// UI thread <-> network task handshake. Each flag has exactly one writer at any
+// point in the cycle, so no mutex is needed: the UI fills aiPendingBody and
+// raises aiRequestPending, the task consumes it and raises aiReplyReady, the UI
+// drains that and drops aiBusy. aiBusy also blocks a second send mid-flight.
+volatile bool aiRequestPending = false;
+volatile bool aiReplyReady     = false;
+volatile bool aiBusy           = false;
+String aiPendingBody;   // fully built JSON, so the task never reads aiMsgs
+String aiReplyText;
+bool   aiTaskStarted = false;
+
+// =============================================================================
 // FUNCTION PROTOTYPES
 // =============================================================================
+void   aiAppendMsg(bool fromUser, const String &text);
+void   aiSendMessage();
+void   aiStartTask();
+String aiToAscii(const String &in);
+int    aiRenderChat(int baseY, bool draw, int yOffset = 0);
+void   drawAiNoWifi(int yOffset);
+void   drawAiChat(int yOffset);
 void drawBootScreen();
 void drawStatusBar(int yOffset);
 void drawPage2(int yOffset);
@@ -693,7 +833,7 @@ void drawShutdownConfirm(int yOffset);
 void drawShuttingDown(int yOffset);
 void playBootTone();
 void stepTimerRingTone();
-void enterLightSleep();
+void enterDeepSleep();
 void initEspNow();
 void deinitEspNow();
 void addTxPeer(const uint8_t* mac);
@@ -701,7 +841,6 @@ void removeTxPeer();
 void sendTxCommand();
 void startTxSession();
 
-void drawBatteryIcon(int x, int y, int fillPercent);
 void drawCenteredText(Adafruit_SSD1306 &d, const String &text, int16_t y, uint8_t size = 1, int xOffset = 0);
 void drawBoxedCenteredText(Adafruit_SSD1306 &d, const char* text, int x, int y, int w, int h, bool inverted);
 
@@ -838,7 +977,7 @@ void initEspNow() {
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(true);
   delay(50);
-  WiFi.mode(WIFI_STA);
+  wifiStaOn();
   delay(50);
 
   // Pin to channel 1 to match the receiver library. ESP-NOW unicast requires
@@ -889,14 +1028,14 @@ void deinitEspNow() {
     wifiWasAutoDisabled = false;
     wifiEnabled = true;
     WiFi.setAutoReconnect(true);
-    WiFi.mode(WIFI_STA);
+    wifiStaOn();
     String pwd = findSavedPwd(lastConnectedSSID);
     if (lastConnectedSSID.length() > 0 && pwd.length() > 0) {
       WiFi.begin(lastConnectedSSID.c_str(), pwd.c_str());
     }
     Serial.println(F("[TX] Manage WiFi: Wi-Fi re-enabled on exit"));
   } else if (wifiEnabled) {
-    WiFi.mode(WIFI_STA);
+    wifiStaOn();
   } else {
     WiFi.mode(WIFI_OFF);
   }
@@ -967,25 +1106,166 @@ void startTxSession() {
 }
 
 // =============================================================================
+// IP5306 KEEP-ALIVE
+// =============================================================================
+static bool ip5306Read(uint8_t reg, uint8_t &val) {
+  Wire.beginTransmission(IP5306_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)IP5306_ADDR, (uint8_t)1) != 1) return false;
+  val = Wire.read();
+  return true;
+}
+
+// The IP5306 treats a load under ~45mA as "nothing plugged in" and cuts its
+// boost output after a light-load timeout. Deep sleep draws far less than that,
+// so without this the whole board would simply lose power mid-sleep.
+//
+// SYS_CTL0 has to be read-modify-written: the vendor doc says registers must
+// only have the bits in use touched — bits 7:6 are reserved with special control
+// functions, and bit 4 is the charger enable.
+bool ip5306KeepAlive() {
+  const uint8_t want = IP5306_BOOST_EN | IP5306_KEEP_ON;
+
+  for (int attempt = 0; attempt < 3; attempt++) {
+    uint8_t reg;
+    if (!ip5306Read(IP5306_REG_SYS_CTL0, reg)) { delay(5); continue; }
+
+    if ((reg & want) == want) {
+      Serial.printf("[IP5306] SYS_CTL0=0x%02X - keep-alive already set\n", reg);
+      return true;
+    }
+
+    Wire.beginTransmission(IP5306_ADDR);
+    Wire.write(IP5306_REG_SYS_CTL0);
+    Wire.write((uint8_t)(reg | want));
+    if (Wire.endTransmission() != 0) { delay(5); continue; }
+
+    uint8_t after;
+    bool ok = ip5306Read(IP5306_REG_SYS_CTL0, after) && ((after & want) == want);
+    Serial.printf("[IP5306] SYS_CTL0 0x%02X -> 0x%02X (%s)\n",
+                  reg, after, ok ? "keep-alive set" : "READBACK MISMATCH");
+    return ok;
+  }
+
+  Serial.println(F("[IP5306] no response at 0x75 - keep-alive NOT set"));
+  return false;
+}
+
+// =============================================================================
+// WiFi RADIO START
+// =============================================================================
+// Starts the station radio at a reduced transmit power. On REV 2.0, turning WiFi on resets the chip
+// with a full power loss (reset reason POWERON, not a crash), which points at the supply collapsing
+// under the radio's transmit bursts: an active scan sends probe requests at the default ~20 dBm.
+// 8.5 dBm draws much less peak current and still reaches across a room or two. This is an
+// experiment — raise WIFI_TX_POWER once the supply is sorted. setTxPower only takes effect once the
+// radio is up, hence the order.
+#define WIFI_TX_POWER WIFI_POWER_8_5dBm
+void wifiStaOn() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_TX_POWER);
+}
+
+// One line of supply readings. VBUS and the battery both go through 10k/10k dividers (so x2).
+void printPower(const char* tag) {
+  Serial.printf("[PWR] %s: VBUS=%d mV | BAT=%d mV\n", tag,
+                (int)analogReadMilliVolts(PIN_USB_SENSE) * 2, (int)analogReadMilliVolts(PIN_BATTERY) * 2);
+}
+
+// =============================================================================
+// BOOT DIAGNOSTICS
+// =============================================================================
+// Why did the chip just start? Distinguishes a real deep-sleep wake from a crash, a watchdog, a
+// software restart, and — the interesting one on a battery board — a supply dip (BROWNOUT) or a
+// full power loss (POWERON). Printed at the top of setup() and again at the end: after a power
+// loss the USB connection re-enumerates, and anything printed in the first moments is lost.
+void printBootReason() {
+  esp_reset_reason_t r = esp_reset_reason();
+  const char* rn;
+  switch (r) {
+    case ESP_RST_POWERON:   rn = "POWERON (power was lost and came back)"; break;
+    case ESP_RST_EXT:       rn = "EXT (EN pin / reset button)";            break;
+    case ESP_RST_SW:        rn = "SW (software restart)";                  break;
+    case ESP_RST_PANIC:     rn = "PANIC (crash)";                          break;
+    case ESP_RST_INT_WDT:   rn = "INT_WDT (interrupt watchdog)";           break;
+    case ESP_RST_TASK_WDT:  rn = "TASK_WDT (task watchdog)";               break;
+    case ESP_RST_WDT:       rn = "WDT (other watchdog)";                   break;
+    case ESP_RST_DEEPSLEEP: rn = "DEEPSLEEP (woke from deep sleep)";       break;
+    case ESP_RST_BROWNOUT:  rn = "BROWNOUT (supply voltage dipped)";       break;
+    default:                rn = "other";                                  break;
+  }
+
+  esp_sleep_wakeup_cause_t w = esp_sleep_get_wakeup_cause();
+  const char* wn;
+  switch (w) {
+    case ESP_SLEEP_WAKEUP_UNDEFINED: wn = "none (not a sleep wake)"; break;
+    case ESP_SLEEP_WAKEUP_EXT1:      wn = "EXT1 (power button)";     break;
+    case ESP_SLEEP_WAKEUP_TIMER:     wn = "TIMER";                   break;
+    case ESP_SLEEP_WAKEUP_GPIO:      wn = "GPIO";                    break;
+    default:                         wn = "other";                   break;
+  }
+
+  Serial.printf("[BOOT] reset reason: %s [%d] | wake cause: %s [%d]\n", rn, (int)r, wn, (int)w);
+  // The singular wake-cause call returns only one source and loses it if several fire together, so
+  // also print the full bitmap (bit N set = wake source number N; 3 = EXT1, 4 = TIMER, 7 = GPIO) and
+  // which pins the GPIO wake saw.
+  Serial.printf("[BOOT] all wake sources bitmap: 0x%X | gpio wake pins: 0x%llX | ext1 wake pins: 0x%llX\n",
+                (unsigned)esp_sleep_get_wakeup_causes(),
+                (unsigned long long)esp_sleep_get_gpio_wakeup_status(),
+                (unsigned long long)esp_sleep_get_ext1_wakeup_status());
+}
+
+// =============================================================================
 // SETUP
 // =============================================================================
 void setup() {
+  // enterDeepSleep() latches the buzzer pad and the power-button pad through
+  // sleep. Neither pinMode() nor a deep-sleep wake releases those holds, and a
+  // held buzzer pad would ignore tone() for the whole session — so release them
+  // before anything touches these pins. The buzzer pad is first driven to the
+  // level it was held at, so letting go of the hold doesn't glitch the MOSFET gate.
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  gpio_hold_dis((gpio_num_t)PIN_BUZZER);
+  rtc_gpio_hold_dis((gpio_num_t)SYS_CENTRE);
+  rtc_gpio_deinit((gpio_num_t)SYS_CENTRE);   // back to a plain digital GPIO
+
   Serial.begin(115200);
   delay(100);
 
+  // Deep sleep resets the chip, so a wake is a full boot. If the wake press is
+  // still physically held, make the long-press-shutdown logic wait for release
+  // (the light-sleep path used to do the same thing right after waking).
+  printBootReason();
+  // Any deep-sleep wake: the press that woke us may still be held. Keyed off the reset reason, not
+  // the wake cause — esp_sleep_get_wakeup_cause() loses the source when several fire at once.
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
+    powerBtnWaitingRelease = true;
+  }
+
+  // Balanced mode's 10 minute timer wake: no display, no boot animation -- just the quick Discord check
+  // (PowerMode.ino), run from loop(). A button press there restarts into a normal boot.
+  if (pmIsBackgroundWake()) {
+    pmBgActive = true;
+    pmBackgroundSetup();
+    return;
+  }
+
   Wire.begin(PIN_SDA, PIN_SCL);
-  // 800kHz caused severe lag (multi-second button delay) — both the SSD1306
-  // and MCP23017 are only rated for Fast Mode (400kHz); 800kHz was pushing
-  // real I2C transactions into failure/retry, and each failed transaction
-  // eats up to the full 50ms Wire timeout before giving up. With 10 MCP reads
-  // per readButtons() call, that compounds fast. 400kHz is still 4x the
-  // default and stays within both devices' actual rated spec.
-  Wire.setClock(400000);
+  // A bus-wide 800kHz caused severe lag (multi-second button delay): the
+  // MCP23017 was pushed into failure/retry, and each failed transaction eats up
+  // to the full 50ms Wire timeout before giving up. So the bus itself stays at
+  // 400kHz for the MCP23017 and IP5306; only the SSD1306 frame pushes go faster,
+  // via the clkDuring value the display object was built with (I2C_DISPLAY_HZ).
+  Wire.setClock(I2C_BUS_HZ);
   // Hard cap on any single I2C transaction so a glitched bus (e.g. a slave
   // holding SDA low after a noisy edge on wake) can never freeze the whole
   // sketch. Without this the Wire ISR can spin forever waiting on the flag.
   Wire.setTimeOut(50);
   delay(100);
+
+  ip5306KeepAlive();
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println(F("SSD1306 allocation failed"));
@@ -999,8 +1279,9 @@ void setup() {
 
   pinMode(PIN_BATTERY,  INPUT);
   pinMode(PIN_USB_SENSE, INPUT);
-  // GPIO2 is a strapping pin on classic WROOM-32 (crashes if driven at boot);
-  // on ESP32-C6 (target hardware) it's a plain GPIO, safe to use as buzzer output.
+  batteryBegin();
+  loadBatterySettings();
+  // Buzzer pin drives a MOSFET gate (MLT-8530 passive buzzer).
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(SYS_CENTRE,   INPUT_PULLUP);
   // GPIO6-11 are wired internally to the SPI flash chip on classic ESP32 (WROOM-32/DevKit)
@@ -1014,7 +1295,7 @@ void setup() {
 
   playBootTone();
 
-  WiFi.mode(WIFI_STA);
+  wifiStaOn();
   WiFi.setSleep(true);
   WiFi.disconnect(true);
   delay(100);
@@ -1023,6 +1304,7 @@ void setup() {
   loadCredentials();
   loadForbidden();
   loadSettings();
+  secLoad();
   Serial.println("[OK] Credentials done");
 
   prefs.begin("wifi_creds", true);
@@ -1032,31 +1314,34 @@ void setup() {
 
   if (wifiAutoOn) {
     wifiEnabled = true;
-    WiFi.mode(WIFI_STA);
+    wifiStaOn();
   }
 
   startConnectivityPinger();
   startWifiBackgroundTask();
 
-  // LittleFS.begin(true) with format-on-fail can hang the WDT on WROOM-32
-  // if no LittleFS partition exists in the partition table.
-  // Pass 'false' to skip auto-format and fail gracefully instead.
+  // LittleFS.begin(true) (format-on-fail) can hang the WDT when there is no filesystem
+  // partition at all, so mount without it first. On a fresh board the partition exists
+  // (partitions.csv has one) but has never been formatted, so a failed mount is retried
+  // with format enabled — but only once the partition is confirmed to be there.
+  // Dino's high score and Discord's contacts and chat logs all live on this filesystem.
   if (!LittleFS.begin(false)) {
-    Serial.println("[WARN] LittleFS not mounted (no partition or needs format).");
-    Serial.println("[WARN] Use Tools > Partition Scheme > 'Default 4MB with spiffs' in Arduino IDE.");
+    bool havePartition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                  ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL) != NULL;
+    if (havePartition && LittleFS.begin(true)) {
+      Serial.println("[OK] LittleFS formatted (first boot) and mounted");
+    } else {
+      Serial.println("[WARN] LittleFS not mounted (no partition or needs format).");
+      Serial.println("[WARN] Use Tools > Partition Scheme > 'Default 4MB with spiffs' in Arduino IDE.");
+    }
   } else {
     Serial.println("[OK] LittleFS done");
   }
 
-  // BLE HID devices are created once and reused for the whole runtime;
-  // bleHid.begin()/.end() (called on entering/exiting BLE mode) control
-  // whether it's actually advertising, not this setup.
-  bleKeyboard = new KeyboardDevice();
-  bleMouse = new MouseDevice();
-  bleHid.addDevice(bleKeyboard);
-  bleHid.addDevice(bleMouse);
 
   Serial.println("Hardware Initialised!");
+  printBootReason();   // again: the first one can be lost if USB re-enumerated after a power loss
+  printPower("boot");
 
   bootStartTime  = millis();
   lastActivityTime = millis();
@@ -1066,6 +1351,8 @@ void setup() {
 // LOOP
 // =============================================================================
 void loop() {
+  if (pmBgActive) { pmBackgroundLoop(); return; }   // background Discord check: nothing else runs
+
   readMcpState(); // one I2C transaction for all 16 inputs; everything below reads the cache
   readButtons();
 
@@ -1095,10 +1382,39 @@ void loop() {
     }
   }
 
+  // Drain a finished AI reply on the UI thread — the network task only ever
+  // hands back a string, the transcript itself is written from here alone.
+  if (aiReplyReady) {
+    aiReplyReady = false;
+    aiBusy       = false;
+    aiAppendMsg(false, aiReplyText.length() ? aiReplyText : String("[No reply]"));
+    aiReplyText  = "";
+    lastActivityTime = millis();   // a reply counts as activity, don't sleep on it
+  }
+
+  dcUpdate();   // applies whatever the Discord network task finished (UI thread only)
+  dcNotifyTick(); // new-message pop-up + buzzer (wakes the display if it was off)
+  secTick();    // clears the "Wrong PIN" message after a moment
+  chargeTick(); // USB plug-in animation (wakes the display if it was off)
+  bleRemote.keepAlive();
+  batteryReportBle();
+  bleStatusActive = bleRemote.isConnected();
+
+  // Supply trace while the radio scans (the part that resets the chip): if the rail sags before it
+  // dies, the last few lines before the reset show it.
+  static unsigned long lastPwrLog = 0;
+  if (currentScreen == SCREEN_WIFI_SCANNING && millis() - lastPwrLog >= 200) {
+    lastPwrLog = millis();
+    printPower("scanning");
+  }
+
   bool inhibitSleep = (currentScreen == SCREEN_STOPWATCH && swRunning) ||
                       (currentScreen == SCREEN_TIMER && tmMode == TM_RINGING) ||
                       (currentScreen == SCREEN_TIMER_ALERT) ||
                       (currentScreen == SCREEN_WIFI_SCANNING) ||
+                      aiBusy ||
+                      dcNetworkBusy() ||
+                      dinoIsRunning() ||
                       (currentScreen == SCREEN_WIFI_PASSWORD && wifiConnecting) ||
                       (currentScreen == SCREEN_WIFI_NTP) ||
                       udpSessionActive || txSessionActive ||
@@ -1110,9 +1426,25 @@ void loop() {
                       // the moment the 10s idle timeout hit mid-flow.
                       (currentScreen >= SCREEN_TX_SCANNING && currentScreen <= SCREEN_TX_WIFI_DISABLE);
 
+  // Balanced power mode: 2 minutes of complete inactivity -> deep sleep, waking every 10 minutes for a quick
+  // Discord check (PowerMode.ino). "Complete" means nothing is running that sleeping would break: no
+  // transmitter/BLE session, no timer or stopwatch counting, no AI/Discord request, no game, no WiFi connect.
+  if (powerMode == POWER_BALANCED && currentScreen != PAGE_BOOT && !inhibitSleep &&
+      !(tmMode == TM_RUNNING || tmMode == TM_RINGING || swRunning || espNowInitialized ||
+        currentScreen == SCREEN_BLE_ADVERTISING || currentScreen == SCREEN_BLE_CONNECTED ||
+        bleRemote.isConnected() ||   // BLE kept alive in the background: deep sleep would drop it
+        currentScreen == SCREEN_SHUTDOWN_CONFIRM || currentScreen == SCREEN_SHUTTING_DOWN ||
+        wifiConnecting) &&
+      millis() - lastActivityTime > BALANCED_IDLE_MS) {
+    Serial.println(F("[POWER] balanced mode: 2 min idle -> deep sleep (wakes in 10 min to check Discord)"));
+    sleepWithTimer = true;
+    enterDeepSleep();   // never returns
+  }
+
   if (!isDisplaySleep && currentScreen != PAGE_BOOT && !inhibitSleep) {
-    if (millis() - lastActivityTime > 10000) {
+    if (millis() - lastActivityTime > (unsigned long)displaySleepSec * 1000UL) {
       isDisplaySleep = true;
+      dcNotifyReset();   // a pop-up on screen goes away with the display
       // Force straight to Home the moment the screen goes dark — inhibitSleep
       // above guarantees we're always on an idle menu screen here, never mid
       // session, so this can never interrupt anything. Doing the reset here
@@ -1126,6 +1458,7 @@ void loop() {
       isAnimating = false;
       animOffsetX = animOffsetY = 0;
       page2Focus = 0;
+      secResetFlow();   // a half-typed PIN must not survive the display timing out
       renderFrame();
       display.display();
       return;
@@ -1139,7 +1472,7 @@ void loop() {
   // confirm screen from the home hub or the apps menu, per spec.
   bool powerBtnDown = (digitalRead(SYS_CENTRE) == LOW);
   if (powerBtnWaitingRelease) {
-    // Ignore entirely until the button that woke us from light sleep is
+    // Ignore entirely until the button that woke us from deep sleep is
     // actually released — prevents a still-held wake press from being
     // re-read as a fresh long-press the moment boot reaches PAGE_OPTIONS.
     if (!powerBtnDown) powerBtnWaitingRelease = false;
@@ -1297,7 +1630,7 @@ void loop() {
       if (buttonJustPressed[4]) {
         if (page2Focus == 1) {
           appMenuIndex = 0;
-          startAnimation(SCREEN_APPS_MENU, -64);
+          secRequestAccess(SCREEN_APPS_MENU);   // asks for the PIN first, if one is set
         }
         else if (page2Focus == 0) { // Transmitter
           txMenuFocus = 0;
@@ -1307,7 +1640,7 @@ void loop() {
         else if (page2Focus == 2) { // Settings
           settingsMenuIndex = 0;
           settingsMenuScroll = 0;
-          startAnimation(SCREEN_SETTINGS_MENU, -64);
+          secRequestAccess(SCREEN_SETTINGS_MENU);   // asks for the PIN first, if one is set
         }
       }
     }
@@ -1331,7 +1664,9 @@ void loop() {
     else if (currentScreen == SCREEN_SHUTTING_DOWN) {
       lastActivityTime = millis();
       if (millis() - shuttingDownStart > 1400) {
-        enterLightSleep(); // returns here on wake — no reboot
+        // Balanced mode keeps checking Discord every 10 minutes after a manual shutdown too.
+        sleepWithTimer = (powerMode == POWER_BALANCED);
+        enterDeepSleep(); // never returns — a wake is a full reboot through setup()
       }
     }
 
@@ -1344,12 +1679,19 @@ void loop() {
         if (settingsMenuIndex == -1) {
           startAnimation(PAGE_OPTIONS, 64);
         } else if (settingsMenuIndex == 3) { // Device Name
-          kbInputBuffer  = txDeviceName; currentKBMode = KB_UPPER;
+          kbInputBuffer  = txDeviceName; kbSetStartMode();
           kbCursorRow    = 0; kbCursorCol = 0;
           kbTextCursor   = kbInputBuffer.length();
           kbScrollOffset = 0;
           kbReturnScreen = SCREEN_SETTINGS_MENU;
           currentScreen  = SCREEN_WIFI_KEYBOARD;
+        } else if (settingsMenuIndex == 6) { // Power Mode
+          powerEditFocus = (powerMode == POWER_BALANCED) ? 0 : 1;
+          startAnimation(SCREEN_SETTINGS_POWER, -64);
+        } else if (settingsMenuIndex == 5) { // Sleep Time
+          sleepEditValue = displaySleepSec;
+          sleepEditFocus = 0;
+          startAnimation(SCREEN_SETTINGS_SLEEP, -64);
         } else if (settingsMenuIndex == 4) { // Manage WiFi
           manageWifiFocusLine = -1;             // start on Back so the text reads from the top
           manageWifiCursor = manageWifi ? 0 : 1; // preselect the current setting
@@ -1385,6 +1727,51 @@ void loop() {
           saveFreqSetting(settingsFreqTarget, hz);
           startAnimation(SCREEN_SETTINGS_MENU, 64);
         }
+      }
+    }
+
+    // ===== SETTINGS: SLEEP TIME (5-60 s) =====
+    // Left/Right = -1/+1 (hold to repeat, speeds up), Center on the value = save, Up = Back.
+    else if (currentScreen == SCREEN_SETTINGS_SLEEP) {
+      static unsigned long slHoldStart = 0, slLastRepeat = 0;
+      int dir = 0;
+      if (sleepEditFocus == 0) {
+        if (buttonJustPressed[2]) { dir = -1; slHoldStart = slLastRepeat = millis(); }
+        else if (buttonJustPressed[3]) { dir = 1; slHoldStart = slLastRepeat = millis(); }
+        else if ((buttonStates[2] || buttonStates[3]) && !(buttonStates[2] && buttonStates[3])) {
+          unsigned long held = millis() - slHoldStart;
+          unsigned long rate = (held > 1500) ? 40 : 100;
+          if (held > 350 && millis() - slLastRepeat > rate) {
+            slLastRepeat = millis();
+            dir = buttonStates[3] ? 1 : -1;
+          }
+        }
+        if (dir != 0) sleepEditValue = constrain(sleepEditValue + dir, SLEEP_SEC_MIN, SLEEP_SEC_MAX);
+      }
+      if (buttonJustPressed[0]) sleepEditFocus = -1;
+      if (buttonJustPressed[1] && sleepEditFocus == -1) sleepEditFocus = 0;
+      if (buttonJustPressed[4]) {
+        if (sleepEditFocus == 0) {
+          displaySleepSec = sleepEditValue;
+          saveSleepSec(displaySleepSec);
+        }
+        startAnimation(SCREEN_SETTINGS_MENU, 64);
+      }
+    }
+
+    // ===== SETTINGS: POWER MODE (Balanced / Power) =====
+    else if (currentScreen == SCREEN_SETTINGS_POWER) {
+      if (buttonJustPressed[0]) powerEditFocus = -1;                                   // Up to Back
+      if (buttonJustPressed[1] && powerEditFocus == -1) powerEditFocus = (powerMode == POWER_BALANCED) ? 0 : 1;
+      if (buttonJustPressed[2] && powerEditFocus >= 0) powerEditFocus = 0;             // Left = Balanced
+      if (buttonJustPressed[3] && powerEditFocus >= 0) powerEditFocus = 1;             // Right = Power
+      if (buttonJustPressed[4]) {
+        if (powerEditFocus >= 0) {
+          powerMode = (powerEditFocus == 0) ? POWER_BALANCED : POWER_FULL;
+          savePowerMode(powerMode);
+          lastActivityTime = millis();   // the 2 minute idle count starts from now
+        }
+        startAnimation(SCREEN_SETTINGS_MENU, 64);
       }
     }
 
@@ -1470,6 +1857,7 @@ void loop() {
               // radio off channel 1 mid-session) and remember to restore it on exit.
               wifiWasAutoDisabled = true;
               wifiEnabled = false;
+              dcGatewayPause();   // Discord's websocket closes cleanly before the radio goes; resumes with WiFi
               WiFi.setAutoReconnect(false);
               WiFi.disconnect(true);
               initEspNow();
@@ -1508,12 +1896,17 @@ void loop() {
           // the hard Bluetooth legacy-advertising payload limit.
           const char* SUFFIX = "-BLE";
           String base = txDeviceName;
-          if (base.length() + strlen(SUFFIX) > 30) {
-            base = base.substring(0, 30 - strlen(SUFFIX));
+          if (base.length() + strlen(SUFFIX) > 29) {
+            base = base.substring(0, 29 - strlen(SUFFIX));
           }
-          bleHid.deviceName = (base + SUFFIX).c_str();
-          bleHid.begin();
-          startAnimation(SCREEN_BLE_ADVERTISING, -64);
+          bleRemote.start((base + SUFFIX).c_str()); // no-op if BLE is already alive
+          bleRemote.releaseAll();                   // ignore the press that opened this screen
+          if (bleRemote.isConnected()) {
+            bleSessionActive = true;
+            startAnimation(SCREEN_BLE_CONNECTED, -64);
+          } else {
+            startAnimation(SCREEN_BLE_ADVERTISING, -64);
+          }
         }
       }
     }
@@ -1522,89 +1915,62 @@ void loop() {
     else if (currentScreen == SCREEN_BLE_ADVERTISING) {
       lastActivityTime = millis();
       bool blePowerBack = (digitalRead(SYS_CENTRE) == LOW);
-      if (buttonJustPressed[2] || blePowerBack) { // Left DPAD or Power = back, cancel advertising
-        bleHid.end();
+      bleRemote.pairingButton(buttonStates[4]);
+      if (buttonJustPressed[2] || blePowerBack) { // Left DPAD or Power = back, BLE keeps advertising
         startAnimation(SCREEN_TX_MENU, 64);
-      } else if (bleHid.isConnected()) {
+      } else if (bleRemote.isConnected()) {
         bleSessionActive = true;
+        bleRemote.releaseAll();
         startAnimation(SCREEN_BLE_CONNECTED, -64);
       }
     }
 
-    // ===== BLE CONNECTED (persistent — screen may sleep, session stays up) =====
+    // ===== BLE CONNECTED (keys are only sent while this screen is open) =====
+    // Hold Power ~1s and let go: back to the menu, link stays up. Hold 3s: turn BLE off.
     else if (currentScreen == SCREEN_BLE_CONNECTED) {
       lastActivityTime = millis();
-      static bool lastBleCentre = false;
       static unsigned long bleCentrePressTime = 0;
       bool bleCentre = (digitalRead(SYS_CENTRE) == LOW);
+      bool leaving = false;
 
-      // DPAD 1 = cursor movement, continuous while held — a cursor should
-      // keep moving as long as the direction is pressed, not jump once.
-      int8_t mx = 0, my = 0;
-      if (buttonStates[0]) my -= BLE_CURSOR_STEP; // Up
-      if (buttonStates[1]) my += BLE_CURSOR_STEP; // Down
-      if (buttonStates[2]) mx -= BLE_CURSOR_STEP; // Left
-      if (buttonStates[3]) mx += BLE_CURSOR_STEP; // Right
-      if (mx != 0 || my != 0) {
-        bleMouse->mouseMove(mx, my);
-        bleMouse->sendMouseReport();
+      if (bleCentre) {
+        if (bleCentrePressTime == 0) bleCentrePressTime = millis();
+        else if (millis() - bleCentrePressTime >= 3000) {
+          leaving = true;
+          txTerminateFocus = 1;
+          startAnimation(SCREEN_TX_TERMINATE, -64);
+        }
+      } else if (bleCentrePressTime != 0) {
+        if (millis() - bleCentrePressTime >= 600) {
+          leaving = true;
+          bleSessionActive = false;
+          startAnimation(SCREEN_TX_MENU, 64);
+        }
+        bleCentrePressTime = 0;
       }
 
-      // DPAD 1 Center = left click. mouseClick() in the HID library is a
-      // no-op (see MouseDevice.cpp) — press/release on the actual button
-      // edges is the only way to get a real press-and-hold click.
-      static bool lastLeftCentre = false;
-      bool leftCentre = buttonStates[4];
-      if (leftCentre && !lastLeftCentre) bleMouse->mousePress();
-      if (!leftCentre && lastLeftCentre) bleMouse->mouseRelease();
-      lastLeftCentre = leftCentre;
-
-      // DPAD 2 = arrow keys — discrete press/release per press+release, like
-      // a real keyboard (a stuck "held" key with no release is a real bug).
-      if (dpad2States[0] && !lastDpad2States[0]) { bleKeyboard->keyPress(KEY_UP); bleKeyboard->sendKeyReport(); }
-      if (!dpad2States[0] && lastDpad2States[0]) { bleKeyboard->keyRelease(KEY_UP); bleKeyboard->sendKeyReport(); }
-      if (dpad2States[1] && !lastDpad2States[1]) { bleKeyboard->keyPress(KEY_DOWN); bleKeyboard->sendKeyReport(); }
-      if (!dpad2States[1] && lastDpad2States[1]) { bleKeyboard->keyRelease(KEY_DOWN); bleKeyboard->sendKeyReport(); }
-      if (dpad2States[2] && !lastDpad2States[2]) { bleKeyboard->keyPress(KEY_LEFT); bleKeyboard->sendKeyReport(); }
-      if (!dpad2States[2] && lastDpad2States[2]) { bleKeyboard->keyRelease(KEY_LEFT); bleKeyboard->sendKeyReport(); }
-      if (dpad2States[3] && !lastDpad2States[3]) { bleKeyboard->keyPress(KEY_RIGHT); bleKeyboard->sendKeyReport(); }
-      if (!dpad2States[3] && lastDpad2States[3]) { bleKeyboard->keyRelease(KEY_RIGHT); bleKeyboard->sendKeyReport(); }
-      // DPAD 2 Center = press/select (OK/confirm)
-      if (dpad2States[4] && !lastDpad2States[4]) { bleKeyboard->keyPress(KEY_ENTER); bleKeyboard->sendKeyReport(); }
-      if (!dpad2States[4] && lastDpad2States[4]) { bleKeyboard->keyRelease(KEY_ENTER); bleKeyboard->sendKeyReport(); }
-      for (int i = 0; i < 5; i++) lastDpad2States[i] = dpad2States[i];
-
-      // Analog 1 = Home / Back. These use the HID Consumer (media) page, not
-      // the plain keyboard page — Home/Back are navigation/media commands on
-      // a remote, not text-editing keys, and consumer-page codes are what
-      // TVs/media devices actually expect for these actions.
-      static bool lastAnalog1Up = false, lastAnalog1Down = false;
-      bool analog1Up = mcpBtn(ANALOG_1_UP);
-      bool analog1Down = mcpBtn(ANALOG_1_DOWN);
-      if (analog1Up && !lastAnalog1Up)     { bleKeyboard->mediaKeyPress(KEY_MEDIA_WWWHOME);   bleKeyboard->sendMediaKeyReport(); }
-      if (!analog1Up && lastAnalog1Up)     { bleKeyboard->mediaKeyRelease(KEY_MEDIA_WWWHOME); bleKeyboard->sendMediaKeyReport(); }
-      if (analog1Down && !lastAnalog1Down) { bleKeyboard->mediaKeyPress(KEY_MEDIA_WWWBACK);   bleKeyboard->sendMediaKeyReport(); }
-      if (!analog1Down && lastAnalog1Down) { bleKeyboard->mediaKeyRelease(KEY_MEDIA_WWWBACK); bleKeyboard->sendMediaKeyReport(); }
-      lastAnalog1Up = analog1Up; lastAnalog1Down = analog1Down;
-
-      // Analog 2 = Volume Up / Down (also HID Consumer page)
-      static bool lastAnalog2Up = false, lastAnalog2Down = false;
-      bool analog2Up = mcpBtn(ANALOG_2_UP);
-      bool analog2Down = mcpBtn(ANALOG_2_DOWN);
-      if (analog2Up && !lastAnalog2Up)     { bleKeyboard->mediaKeyPress(KEY_MEDIA_VOLUMEUP);   bleKeyboard->sendMediaKeyReport(); }
-      if (!analog2Up && lastAnalog2Up)     { bleKeyboard->mediaKeyRelease(KEY_MEDIA_VOLUMEUP); bleKeyboard->sendMediaKeyReport(); }
-      if (analog2Down && !lastAnalog2Down) { bleKeyboard->mediaKeyPress(KEY_MEDIA_VOLUMEDOWN);   bleKeyboard->sendMediaKeyReport(); }
-      if (!analog2Down && lastAnalog2Down) { bleKeyboard->mediaKeyRelease(KEY_MEDIA_VOLUMEDOWN); bleKeyboard->sendMediaKeyReport(); }
-      lastAnalog2Up = analog2Up; lastAnalog2Down = analog2Down;
-
-      // System Center/Power, held ~1s, terminates the session — same pattern
-      // used by the ESP-NOW/WiFi UDP control screens.
-      if (bleCentre && !lastBleCentre) bleCentrePressTime = millis();
-      if (bleCentre && (millis() - bleCentrePressTime > 1000)) {
-        txTerminateFocus = 1;
-        startAnimation(SCREEN_TX_TERMINATE, -64);
+      if (!leaving && !bleRemote.isConnected()) {
+        leaving = true;
+        bleSessionActive = false;
+        startAnimation(SCREEN_BLE_ADVERTISING, 64);
       }
-      lastBleCentre = bleCentre;
+
+      if (leaving) {
+        bleCentrePressTime = 0;
+        bleRemote.releaseAll();
+      } else {
+        BleRemoteInput in;
+        in.up = buttonStates[0];  in.down = buttonStates[1];
+        in.left = buttonStates[2]; in.right = buttonStates[3];
+        in.ok = buttonStates[4];
+        in.back = mcpBtn(SYS_LEFT);        in.home = mcpBtn(SYS_RIGHT);
+        in.volUp = mcpBtn(ANALOG_1_UP);    in.volDown = mcpBtn(ANALOG_1_DOWN);
+        in.mouseUp = dpad2States[0];       in.mouseDown = dpad2States[1];
+        in.mouseLeft = dpad2States[2];     in.mouseRight = dpad2States[3];
+        in.click = dpad2States[4];
+        in.scrollUp = mcpBtn(ANALOG_2_UP); in.scrollDown = mcpBtn(ANALOG_2_DOWN);
+        bleRemote.update(in);
+      }
     }
 
     // ===== DISABLE WIFI? (gate before ESP_NOW / SMART_CONNECT) =====
@@ -1616,6 +1982,7 @@ void loop() {
           // YES — fully shut WiFi down so nothing touches the radio, then go.
           wifiEnabled = false;
           wifiAutoOn = false;
+          dcGatewayPause();   // Discord's websocket closes cleanly before the radio goes
           WiFi.setAutoReconnect(false);
           WiFi.disconnect(true);
           initEspNow();
@@ -1684,7 +2051,7 @@ void loop() {
         if (txUdpIpCursor == -1) {
           startAnimation(SCREEN_TX_UDP_MODE, 64);
         } else if (txUdpIpCursor == 0) { // open keyboard to edit IP
-          kbInputBuffer = udpTargetIP; currentKBMode = KB_LOWER;
+          kbInputBuffer = udpTargetIP; currentKBMode = KB_LOWER; kbShiftOnce = false;   // digits and dots: no capital-first
           kbCursorRow = 0; kbCursorCol = 0;
           kbTextCursor   = kbInputBuffer.length();
           kbScrollOffset = 0;
@@ -1999,7 +2366,7 @@ void loop() {
     else if (currentScreen == SCREEN_TX_TERMINATING) {
       if (millis() - txTerminatingStart > 2000) {
         if (bleSessionActive) {
-          bleHid.end();
+          bleRemote.stop();
           bleSessionActive = false;
         }
         if (udpSessionActive) {
@@ -2056,10 +2423,31 @@ void loop() {
           calcCursorRow = 0; calcCursorCol = 0;
           calcInput1 = ""; calcInput2 = ""; calcOp = ' '; calcIsOpSet = false; calcError = false;
           startAnimation(SCREEN_CALCULATOR, -64);
-        } else if (appMenuIndex == 4) { // Exit to Boot
+        } else if (appMenuIndex == 4) { // AI Chatbot
+          if (WiFi.status() == WL_CONNECTED) {
+            aiFocus = 1; aiScrollMode = false;
+            startAnimation(SCREEN_AI_CHAT, -64);
+          } else {
+            startAnimation(SCREEN_AI_NOWIFI, -64);
+          }
+        } else if (appMenuIndex == 5) { // Discord
+          dcOpenApp();
+        } else if (appMenuIndex == 6) { // Dino Game
+          dinoOpen();
+          startAnimation(SCREEN_DINO, -64);
+        } else if (appMenuIndex == 7) { // Security
+          secOpenFromApps();
+        } else if (appMenuIndex == 8) { // Battery
+          batteryOpenApp();
+        } else if (appMenuIndex == 9) { // Exit to Boot
           startAnimation(PAGE_OPTIONS, 64);
         }
       }
+    }
+
+    // ===== BATTERY APP =====
+    else if (currentScreen == SCREEN_BATTERY || currentScreen == SCREEN_BATTERY_INDICATOR) {
+      batteryButtons();
     }
 
     // ===== STOPWATCH =====
@@ -2157,8 +2545,9 @@ void loop() {
       if (buttonJustPressed[2] && wifiConfirmCursor == 1) wifiConfirmCursor = 0;
       if (buttonJustPressed[4]) {
         if (wifiConfirmCursor == 0) {
+          printPower("before WiFi on");
           wifiEnabled = true; wifiStatusMsg = ""; wifiRetryCount = 0;
-          WiFi.mode(WIFI_STA); WiFi.scanDelete();
+          wifiStaOn(); WiFi.scanDelete();
           if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
             wifiScanStart = millis(); wifiScanResults = -1;
             startAnimation(SCREEN_WIFI_SCANNING, -64);
@@ -2204,7 +2593,7 @@ void loop() {
       if (buttonJustPressed[4]) {
         if (wifiPasswordCursor == -1) { WiFi.disconnect(); startAnimation(SCREEN_WIFI_RESULTS, 64); }
         else if (wifiPasswordCursor == 0) {
-          kbInputBuffer = wifiPassword; currentKBMode = KB_LOWER;
+          kbInputBuffer = wifiPassword; kbSetStartMode();
           kbCursorRow = 0; kbCursorCol = 0;
           kbTextCursor   = kbInputBuffer.length();
           kbScrollOffset = 0;
@@ -2269,6 +2658,15 @@ void loop() {
               saveDeviceName(txDeviceName);
             }
           }
+          // Enter parks the text in the input box and puts the cursor on SEND,
+          // so posting it is one more press rather than an accidental send.
+          else if (kbReturnScreen == SCREEN_AI_CHAT) {
+            aiInputText = kbInputBuffer;
+            aiFocus = (aiInputText.length() > 0) ? 2 : 1;
+          }
+          else if (kbReturnScreen == SCREEN_DISCORD_CHAT || kbReturnScreen == SCREEN_DISCORD_ADD) {
+            dcKeyboardCommit();
+          }
           else wifiPassword = kbInputBuffer;
           currentScreen = kbReturnScreen;
         } else if (strcmp(key, "CL") == 0) {
@@ -2288,16 +2686,29 @@ void loop() {
             kbTextCursor--;
           }
         } else if (strcmp(key, "^") == 0) {
-          if (currentKBMode == KB_LOWER) currentKBMode = KB_UPPER;
-          else if (currentKBMode == KB_UPPER) currentKBMode = KB_SYMBOL;
-          else currentKBMode = KB_LOWER;
+          if (kbShiftOnce && currentKBMode == KB_UPPER) {
+            currentKBMode = KB_LOWER;   // ^ on the automatic first capital means "no, lowercase"
+          } else {
+            if (currentKBMode == KB_LOWER) currentKBMode = KB_UPPER;
+            else if (currentKBMode == KB_UPPER) currentKBMode = KB_SYMBOL;
+            else currentKBMode = KB_LOWER;
+          }
+          kbShiftOnce = false;
         } else {
           // Device name flows into a char[20] packet field — cap at 19 chars
           // (+null) so nothing gets silently truncated mid-name on the wire.
           bool atCap = (kbReturnScreen == SCREEN_SETTINGS_MENU && kbInputBuffer.length() >= 19);
+          // Discord's name/ID/message fields have their own length and character rules.
+          if (kbReturnScreen == SCREEN_DISCORD_CHAT || kbReturnScreen == SCREEN_DISCORD_ADD) {
+            atCap = !dcKeyboardAllow(key);
+          }
           if (!atCap) {
             kbInputBuffer = kbInputBuffer.substring(0, kbTextCursor) + String(key) + kbInputBuffer.substring(kbTextCursor);
             kbTextCursor += String(key).length();
+            if (kbShiftOnce) {          // the automatic first capital is used up
+              if (currentKBMode == KB_UPPER) currentKBMode = KB_LOWER;
+              kbShiftOnce = false;
+            }
           }
         }
       }
@@ -2486,6 +2897,63 @@ void loop() {
       }
     }
 
+    // ===== AI CHATBOT — no WiFi notice =====
+    else if (currentScreen == SCREEN_AI_NOWIFI) {
+      if (buttonJustPressed[2] || buttonJustPressed[4]) startAnimation(SCREEN_APPS_MENU, 64);
+    }
+
+    // ===== AI CHATBOT =====
+    else if (currentScreen == SCREEN_AI_CHAT) {
+      // Scroll mode swallows Up/Down for the transcript; center hands control back.
+      if (aiScrollMode) {
+        if (buttonJustPressed[0]) aiScroll -= AI_LINE_H;
+        if (buttonJustPressed[1]) aiScroll += AI_LINE_H;
+        if (aiScroll < 0) aiScroll = 0;   // upper clamp; lower clamp needs the
+                                          // rendered height, so drawAiChat does it
+        if (buttonJustPressed[4]) aiScrollMode = false;
+      } else {
+        if (buttonJustPressed[0]) { if (aiFocus > -1) aiFocus--; }
+        if (buttonJustPressed[1]) { if (aiFocus <  2) aiFocus++; }
+        // Input and SEND sit side by side, so Left/Right moves between them.
+        if (buttonJustPressed[2]) { if (aiFocus == 2) aiFocus = 1; else if (aiFocus == 1) aiFocus = -1; }
+        if (buttonJustPressed[3]) { if (aiFocus == 1) aiFocus = 2; }
+
+        if (buttonJustPressed[4]) {
+          if (aiFocus == -1) {
+            startAnimation(SCREEN_APPS_MENU, 64);
+          } else if (aiFocus == 0) {
+            aiScrollMode = true;
+          } else if (aiFocus == 1) {
+            kbInputBuffer  = aiInputText;
+            kbTextCursor   = kbInputBuffer.length();
+            kbScrollOffset = 0;
+            kbSetStartMode();
+            kbCursorRow = 0; kbCursorCol = 0;
+            kbReturnScreen = SCREEN_AI_CHAT;
+            currentScreen  = SCREEN_WIFI_KEYBOARD;
+          } else if (aiFocus == 2) {
+            aiSendMessage();
+          }
+        }
+      }
+    }
+
+    // ===== SECURITY =====
+    else if (currentScreen == SCREEN_PIN_ENTRY)        secPinEntryButtons();
+    else if (currentScreen == SCREEN_SECURITY_MENU)    secMenuButtons();
+    else if (currentScreen == SCREEN_SECURITY_CONFIRM) secConfirmButtons();
+
+    // ===== DINO GAME =====
+    else if (currentScreen == SCREEN_DINO)             dinoHandleButtons();
+
+    // ===== DISCORD =====
+    else if (currentScreen == SCREEN_DISCORD_NOWIFI)   dcNoWifiButtons();
+    else if (currentScreen == SCREEN_DISCORD_LIST)     dcListButtons();
+    else if (currentScreen == SCREEN_DISCORD_ADD)      dcAddButtons();
+    else if (currentScreen == SCREEN_DISCORD_DELETE)   dcDeleteButtons();
+    else if (currentScreen == SCREEN_DISCORD_CHAT)     dcHandleButtons();
+    else if (currentScreen == SCREEN_DC_NOTIFY)        dcNotifyButtons();
+
     // The latched press edges have now had their chance to be consumed by
     // whichever screen handler ran above — clear them. Deliberately inside
     // this block, not after it: while animating, the handlers never run, so
@@ -2494,16 +2962,29 @@ void loop() {
 
   } // end !isAnimating
 
+  // The Dino game advances on real elapsed time, so it just needs ticking every pass —
+  // but never mid-slide, when its screen isn't the one being interacted with.
+  if (currentScreen == SCREEN_DINO && !isAnimating) dinoTick();
+
   // ---------- Render ----------
-  // Throttled to ~30Hz. Pushing the 1KB framebuffer over I2C costs ~27ms,
-  // and doing it every single iteration capped the whole loop — including
-  // readButtons() — at ~30Hz. A quick tap that started and ended inside one
-  // of those pushes was never sampled at all. Skipping the push on most
-  // iterations lets loop() run a few hundred times a second, which is what
-  // actually makes buttons (and wake-from-sleep) feel reliable.
-  static unsigned long lastPush = 0;
-  if (millis() - lastPush >= 33) {
-    lastPush = millis();
+  // Throttled to FRAME_HZ. A frame push is one long blocking I2C transfer, and
+  // doing it every single iteration capped the whole loop — including
+  // readButtons() — at the push rate (it was ~30Hz when a push cost ~27ms at
+  // 400kHz). A quick tap that started and ended inside one of those pushes was
+  // never sampled at all. Skipping the push on most iterations lets loop() run
+  // a few hundred times a second, which is what actually makes buttons (and
+  // wake-from-sleep) feel reliable.
+  //
+  // Fixed timestep: the next deadline advances from the previous deadline, not
+  // from "now", so loop()'s ~1ms granularity doesn't shave the average rate
+  // below FRAME_HZ. If a slow frame leaves us a whole period behind, resync
+  // instead of bursting frames to catch up. The signed compare survives micros()
+  // wrapping every ~71 minutes.
+  static uint32_t nextPushUs = 0;
+  uint32_t nowUs = micros();
+  if ((int32_t)(nowUs - nextPushUs) >= 0) {
+    nextPushUs += FRAME_INTERVAL_US;
+    if ((int32_t)(nowUs - nextPushUs) >= 0) nextPushUs = nowUs + FRAME_INTERVAL_US;
     renderFrame(); // clears buffer + draws current/animating screen internally
     display.display();
   }
@@ -2517,17 +2998,23 @@ void loop() {
 void renderFrame() {
   display.clearDisplay();
 
+  if (chargeAnimActive()) { drawChargeAnim(); return; }   // USB just plugged in
+
   // Unified animation + static render path
   if (isAnimating) {
-    // Step the animation offset toward its target
-    if (animOffsetY < animTargetY) animOffsetY += 8;
-    else if (animOffsetY > animTargetY) animOffsetY -= 8;
+    // Step the animation offset toward its target. Steps are per *frame*, so
+    // they're divided by MOTION_DIV to keep the same duration as at 30Hz; every
+    // target (±64, ±128) stays an exact multiple of the divided step.
+    const int stepY = 8  / MOTION_DIV;
+    const int stepX = 16 / MOTION_DIV;
+    if (animOffsetY < animTargetY) animOffsetY += stepY;
+    else if (animOffsetY > animTargetY) animOffsetY -= stepY;
 
-    if (animOffsetX < animTargetX) animOffsetX += 16;
-    else if (animOffsetX > animTargetX) animOffsetX -= 16;
+    if (animOffsetX < animTargetX) animOffsetX += stepX;
+    else if (animOffsetX > animTargetX) animOffsetX -= stepX;
 
     // Snap and finish when close enough
-    if (abs(animOffsetY - animTargetY) < 8 && abs(animOffsetX - animTargetX) < 16) {
+    if (abs(animOffsetY - animTargetY) < stepY && abs(animOffsetX - animTargetX) < stepX) {
       animOffsetY   = 0;
       animOffsetX   = 0;
       currentScreen = animNextScreen;
@@ -2611,6 +3098,22 @@ void drawScreen(ScreenState screen, int yOffset, int xOffset) {
   else if (screen == SCREEN_WIFI_NTP)            drawWifiNTP(yOffset);
   else if (screen == SCREEN_CALCULATOR)          drawCalculator(yOffset);
   else if (screen == SCREEN_CALCULATOR_SCI)      drawCalculatorSci(yOffset);
+  else if (screen == SCREEN_AI_NOWIFI)           drawAiNoWifi(yOffset);
+  else if (screen == SCREEN_AI_CHAT)             drawAiChat(yOffset);
+  else if (screen == SCREEN_PIN_ENTRY)           drawPinEntry(yOffset);
+  else if (screen == SCREEN_SECURITY_MENU)       drawSecurityMenu(yOffset);
+  else if (screen == SCREEN_SECURITY_CONFIRM)    drawSecurityConfirm(yOffset);
+  else if (screen == SCREEN_DINO)                drawDino(yOffset);
+  else if (screen == SCREEN_BATTERY)             drawBattery(yOffset);
+  else if (screen == SCREEN_BATTERY_INDICATOR)   drawBatteryIndicator(yOffset);
+  else if (screen == SCREEN_DISCORD_NOWIFI)      drawDiscordNoWifi(yOffset);
+  else if (screen == SCREEN_DISCORD_LIST)        drawDiscordList(yOffset);
+  else if (screen == SCREEN_DISCORD_ADD)         drawDiscordAdd(yOffset);
+  else if (screen == SCREEN_DISCORD_DELETE)      drawDiscordDelete(yOffset);
+  else if (screen == SCREEN_DISCORD_CHAT)        drawDiscordChat(yOffset);
+  else if (screen == SCREEN_DC_NOTIFY)           drawDiscordNotify(yOffset);
+  else if (screen == SCREEN_SETTINGS_SLEEP)      drawSettingsSleep(yOffset);
+  else if (screen == SCREEN_SETTINGS_POWER)      drawSettingsPower(yOffset);
   else if (screen == SCREEN_SETTINGS_MENU)       drawSettingsMenu(yOffset);
   else if (screen == SCREEN_SETTINGS_FREQ)       drawSettingsFreq(yOffset);
   else if (screen == SCREEN_SETTINGS_MANAGE_WIFI) drawManageWifi(yOffset);
@@ -2699,7 +3202,7 @@ void drawStatusBar(int yOffset) {
     display.print("E");
   }
 
-  drawBatteryIcon(111, 2 + yOffset, 75);
+  drawBatteryStatusGlyph(127, 2 + yOffset);
 
   display.drawFastHLine(0, 12 + yOffset, 128, SSD1306_WHITE);
 }
@@ -2879,6 +3382,8 @@ void drawSettingsMenu(int yOffset) {
       display.print(label);
     }
     else if (idx == 4) display.print(String(settingsItems[idx]) + ": " + (manageWifi ? "YES" : "NO"));
+    else if (idx == 5) display.print(String(settingsItems[idx]) + ": " + String(displaySleepSec) + "s");
+    else if (idx == 6) display.print(String(settingsItems[idx]) + ": " + (powerMode == POWER_BALANCED ? "Balanced" : "Power"));
     else display.print(String(settingsItems[idx]) + ": " + String(freqVals[idx]) + "Hz");
   }
   display.setTextColor(SSD1306_WHITE);
@@ -2895,6 +3400,39 @@ void drawSettingsFreq(int yOffset) {
     char label[8];
     snprintf(label, sizeof(label), "%dHz", freqOptions[i]);
     drawBoxedCenteredText(display, label, x, 38 + yOffset, 37, 18, (settingsFreqFocus == i));
+  }
+}
+
+void drawSettingsSleep(int yOffset) {
+  drawHeader(yOffset, "Sleep Time", (sleepEditFocus == -1));
+  display.setTextColor(SSD1306_WHITE);
+  drawCenteredText(display, "Display off after", 17 + yOffset, 1);
+
+  char label[12];
+  snprintf(label, sizeof(label), "< %ds >", sleepEditValue);
+  drawBoxedCenteredText(display, label, 24, 29 + yOffset, 80, 18, (sleepEditFocus == 0));
+
+  char range[24];
+  snprintf(range, sizeof(range), "%d-%ds of inactivity", SLEEP_SEC_MIN, SLEEP_SEC_MAX);
+  drawCenteredText(display, range, 52 + yOffset, 1);
+}
+
+void drawSettingsPower(int yOffset) {
+  drawHeader(yOffset, "Power Mode", (powerEditFocus == -1));
+  display.setTextColor(SSD1306_WHITE);
+
+  // The saved mode carries a "*"; the focused box is inverted.
+  drawBoxedCenteredText(display, powerMode == POWER_BALANCED ? "*Balanced" : "Balanced", 4,  17 + yOffset, 58, 17, (powerEditFocus == 0));
+  drawBoxedCenteredText(display, powerMode == POWER_FULL ? "*Power" : "Power",           66, 17 + yOffset, 58, 17, (powerEditFocus == 1));
+
+  int shown = (powerEditFocus >= 0) ? powerEditFocus : (powerMode == POWER_BALANCED ? 0 : 1);
+  if (shown == 0) {
+    drawCenteredText(display, "Deep sleep after 2m", 38 + yOffset, 1);
+    drawCenteredText(display, "idle, Discord check", 47 + yOffset, 1);
+    drawCenteredText(display, "every 10 min", 56 + yOffset, 1);
+  } else {
+    drawCenteredText(display, "Never goes to sleep", 44 + yOffset, 1);
+    drawCenteredText(display, "(screen still dims)", 54 + yOffset, 1);
   }
 }
 
@@ -2976,8 +3514,8 @@ void drawManageWifi(int yOffset) {
   // scroll the view by exactly one line's worth of pixels to follow it. The
   // button row (focusLine == totalLines) is clamped to the bottom of content.
   int target = constrain(manageWifiFocusLine * MANAGE_WIFI_LINE_H, 0, maxScroll);
-  if (manageWifiScroll < target)      manageWifiScroll = min(manageWifiScroll + 4, target);
-  else if (manageWifiScroll > target) manageWifiScroll = max(manageWifiScroll - 4, target);
+  if (manageWifiScroll < target)      manageWifiScroll = min(manageWifiScroll + 4 / MOTION_DIV, target);
+  else if (manageWifiScroll > target) manageWifiScroll = max(manageWifiScroll - 4 / MOTION_DIV, target);
 
   int baseY = contentTop + yOffset - manageWifiScroll;
 
@@ -3171,6 +3709,125 @@ void drawCalculatorSci(int yOffset) {
 }
 
 // =============================================================================
+// DRAW — AI CHATBOT
+// =============================================================================
+void drawAiNoWifi(int yOffset) {
+  drawHeader(yOffset, "AI Chatbot", false);
+  display.setTextColor(SSD1306_WHITE);
+  drawCenteredText(display, "WiFi is Off!", 24 + yOffset, 1);
+  drawBoxedCenteredText(display, "OK", 44, 40 + yOffset, 40, 16, true);
+}
+
+// Lays out the whole transcript as wrapped "User: ..." / "AI: ..." lines.
+// Returns total pixel height; with draw=false it's a pure measure pass, which
+// is how both the auto-scroll target and the scroll clamp get computed.
+//
+// yOffset is the frame's animation offset: the clip window has to travel with
+// the frame, since a slide draws this screen and the next one into the same
+// buffer at different offsets. Clipping against fixed screen coordinates makes
+// the text detach from its own frame mid-animation.
+int aiRenderChat(int baseY, bool draw, int yOffset) {
+  int line = 0;
+  const int clipTop = 13 + yOffset;
+  const int clipBot = 49 + yOffset;
+
+  for (int m = 0; m < aiMsgCount; m++) {
+    String s = (aiMsgs[m].fromUser ? "User: " : "AI: ") + aiMsgs[m].text;
+
+    int i = 0, L = s.length();
+    while (i < L) {
+      int take = min((int)AI_WRAP_CHARS, L - i);
+
+      // Prefer breaking on the last space in the window so words stay intact;
+      // an unbroken run longer than a line just gets hard-split.
+      if (take == AI_WRAP_CHARS && (i + take) < L) {
+        int brk = -1;
+        for (int k = take - 1; k > 0; k--) {
+          if (s[i + k] == ' ') { brk = k; break; }
+        }
+        if (brk > 0) take = brk;
+      }
+
+      if (draw) {
+        int y = baseY + line * AI_LINE_H;
+        // Whole-line clip: a line is drawn only if it fits entirely inside the
+        // window, so nothing ever spills into the header or the input row.
+        if (y >= clipTop && (y + 7) <= clipBot) {
+          display.setCursor(2, y);
+          display.print(s.substring(i, i + take));
+        }
+      }
+      i += take;
+      while (i < L && s[i] == ' ') i++;   // swallow the break space
+      line++;
+    }
+  }
+
+  if (aiBusy) {
+    if (draw) {
+      int y = baseY + line * AI_LINE_H;
+      if (y >= clipTop && (y + 7) <= clipBot) {
+        display.setCursor(2, y);
+        display.print("AI: thinking...");
+      }
+    }
+    line++;
+  }
+
+  return line * AI_LINE_H;
+}
+
+void drawAiChat(int yOffset) {
+  display.setFont();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
+
+  int contentH  = aiRenderChat(0, false);
+  int maxScroll = max(0, contentH - AI_VIEW_H);
+  aiScroll = constrain(aiScroll, 0, maxScroll);
+
+  if (aiMsgCount == 0 && !aiBusy) {
+    display.setCursor(2, 23 + yOffset);
+    display.print("Ask me anything.");
+  } else {
+    aiRenderChat(AI_VIEW_TOP + yOffset - aiScroll, true, yOffset);
+  }
+
+  // Scrollbar, so it's obvious there's more above/below.
+  if (maxScroll > 0) {
+    int trackH = AI_VIEW_H;
+    int thumbH = max(4, (trackH * AI_VIEW_H) / contentH);
+    int thumbY = 13 + yOffset + ((trackH - thumbH) * aiScroll) / maxScroll;
+    display.drawFastVLine(126, 13 + yOffset, trackH, SSD1306_WHITE);
+    display.fillRect(125, thumbY, 3, thumbH, SSD1306_WHITE);
+  }
+
+  bool inputSel = (aiFocus == 1);
+  if (inputSel) { display.fillRect(0, 49 + yOffset, 94, 14, SSD1306_WHITE); display.setTextColor(SSD1306_BLACK); }
+  else          { display.drawRect(0, 49 + yOffset, 94, 14, SSD1306_WHITE); display.setTextColor(SSD1306_WHITE); }
+
+  String shown = aiInputText;
+  if (shown.length() == 0) shown = "Type msg...";
+  if (shown.length() > 15) shown = shown.substring(shown.length() - 15);  // track the tail
+  display.setCursor(3, 53 + yOffset);
+  display.print(shown);
+  display.setTextColor(SSD1306_WHITE);
+
+  drawBoxedCenteredText(display, "SEND", 96, 49 + yOffset, 32, 14, (aiFocus == 2));
+
+  drawHeader(yOffset, "AI Chatbot", (aiFocus == -1));
+
+  // Focus/scroll affordance on the transcript: single box = focused,
+  // double box = scroll mode is active and Up/Down now move the text.
+  if (aiFocus == 0) {
+    display.drawRect(0, 12 + yOffset, 128, AI_VIEW_H + 1, SSD1306_WHITE);
+    if (aiScrollMode) display.drawRect(1, 13 + yOffset, 126, AI_VIEW_H - 1, SSD1306_WHITE);
+  }
+  display.setTextWrap(true);
+}
+
+// =============================================================================
 // DRAW — WiFi CONFIRM
 // =============================================================================
 void drawWifiConfirm(int yOffset) {
@@ -3277,6 +3934,19 @@ void drawWifiPassword(int yOffset) {
 }
 
 // =============================================================================
+// KEYBOARD — automatic first capital
+// =============================================================================
+// Called by every screen that opens the keyboard on a text field, after it has filled
+// kbInputBuffer. An empty field starts on the uppercase layout for its first character only
+// (kbShiftOnce); a prefilled one — a saved WiFi password, a half-written message — starts
+// lowercase, so a capital is never forced onto text that already exists. Number-only fields
+// (an IP address, a Discord ID) don't call this: a capital-first layout has no digits on it.
+void kbSetStartMode() {
+  kbShiftOnce = (kbInputBuffer.length() == 0);
+  currentKBMode = kbShiftOnce ? KB_UPPER : KB_LOWER;
+}
+
+// =============================================================================
 // DRAW — WiFi KEYBOARD
 // =============================================================================
 void drawWifiKeyboard() {
@@ -3294,6 +3964,8 @@ void drawWifiKeyboard() {
     display.setTextColor(0x5555);
     if (kbReturnScreen == SCREEN_SETTINGS_MENU) display.print("Type device name...");
     else if (kbReturnScreen == SCREEN_TX_UDP_IP) display.print("Type IP address...");
+    else if (kbReturnScreen == SCREEN_AI_CHAT || kbReturnScreen == SCREEN_DISCORD_CHAT) display.print("Type message...");
+    else if (kbReturnScreen == SCREEN_DISCORD_ADD) display.print(dcKeyboardHint());
     else display.print("Type password...");
     display.setTextColor(SSD1306_WHITE);
   } else {
@@ -3429,8 +4101,8 @@ void drawWifiNTP(int yOffset) {
 void drawTxMenu(int yOffset) {
   // Animate internal scroll toward the focused row
   int target = (txMenuFocus >= 2) ? -32 : 0;
-  if (txMenuScroll < target)      txMenuScroll = min(txMenuScroll + 6, target);
-  else if (txMenuScroll > target) txMenuScroll = max(txMenuScroll - 6, target);
+  if (txMenuScroll < target)      txMenuScroll = min(txMenuScroll + 6 / MOTION_DIV, target);
+  else if (txMenuScroll > target) txMenuScroll = max(txMenuScroll - 6 / MOTION_DIV, target);
 
   const int rowSpacing = 32, boxH = 26, boxW = 54;
   const int colX[2] = {6, 68};
@@ -3623,40 +4295,37 @@ void drawTxScanning(int yOffset) {
 void drawBleAdvertising(int yOffset) {
   display.drawFastHLine(0, 12 + yOffset, 128, SSD1306_WHITE);
   display.setTextColor(SSD1306_WHITE);
-  int16_t x1, y1; uint16_t w, h;
-  display.getTextBounds("BLE", 0, 0, &x1, &y1, &w, &h);
-  display.setCursor((128 - w) / 2, 2 + yOffset);
-  display.print("BLE");
+  drawCenteredText(display, "BLE", 2 + yOffset, 1);
+  drawCenteredText(display, "Pair on your TV:", 16 + yOffset, 1);
 
-  drawCenteredText(display, "ADVERTISING...", 28 + yOffset, 1);
+  // The advertised name, wrapped onto a second line if it is wider than the screen.
+  String name = bleRemote.name();
+  drawCenteredText(display, name.substring(0, 21), 27 + yOffset, 1);
+  if (name.length() > 21) {
+    drawCenteredText(display, name.substring(21), 36 + yOffset, 1);
+  } else {
+    // Indeterminate ping-pong bar: "something is happening".
+    const int barX = 18, barW = 92, barH = 8, chunkW = 26;
+    const int barY = 40 + yOffset;
+    display.drawRect(barX, barY, barW, barH, SSD1306_WHITE);
+    float phase = (millis() % 1800) / 900.0f;
+    if (phase > 1.0f) phase = 2.0f - phase;
+    display.fillRect(barX + 2 + (int)(phase * (barW - 4 - chunkW)), barY + 2, chunkW, barH - 4, SSD1306_WHITE);
+  }
 
-  // Same Windows-style indeterminate ping-pong bar used by ESP-NOW/Smart
-  // Connect scanning, for a consistent "something is happening" feel.
-  const int barX = 18, barW = 92, barH = 8;
-  const int barY = 46 + yOffset;
-  display.drawRect(barX, barY, barW, barH, SSD1306_WHITE);
-
-  const int chunkW = 26;
-  unsigned long t = millis() % 1800;
-  float phase = t / 900.0f;
-  if (phase > 1.0f) phase = 2.0f - phase;
-  int travel = barW - 4 - chunkW;
-  int chunkX = barX + 2 + (int)(phase * travel);
-  display.fillRect(chunkX, barY + 2, chunkW, barH - 4, SSD1306_WHITE);
+  drawCenteredText(display, bleRemote.justForgot() ? "Pairings erased" : "Hold OK: forget pairs", 55 + yOffset, 1);
 }
 
 void drawBleConnected(int yOffset) {
   display.drawFastHLine(0, 12 + yOffset, 128, SSD1306_WHITE);
   display.setTextColor(SSD1306_WHITE);
-  int16_t x1, y1; uint16_t w, h;
-  display.getTextBounds("BLE", 0, 0, &x1, &y1, &w, &h);
-  display.setCursor((128 - w) / 2, 2 + yOffset);
-  display.print("BLE");
+  drawCenteredText(display, "BLE CONNECTED", 2 + yOffset, 1);
 
-  drawCenteredText(display, "Connected!", 20 + yOffset, 1);
-  drawCenteredText(display, "D1: Cursor", 36 + yOffset, 1);
-  drawCenteredText(display, "D2: Arrows", 48 + yOffset, 1);
-  drawCenteredText(display, "Hold Center to exit", 58 + yOffset, 1);
+  drawCenteredText(display, "Left pad: TV", 15 + yOffset, 1);
+  drawCenteredText(display, "Right pad: Mouse", 25 + yOffset, 1);
+  drawCenteredText(display, "L stick: Volume", 35 + yOffset, 1);
+  drawCenteredText(display, "R stick: Scroll", 45 + yOffset, 1);
+  drawCenteredText(display, "Hold PWR: Back", 55 + yOffset, 1);
 }
 
 void drawTxResults(int yOffset) {
@@ -3940,7 +4609,7 @@ void drawTxStatus(int yOffset, int xOffset) {
   display.setCursor((128 - w) / 2 + xOffset, 2 + yOffset);
   display.print("STATUS");
   
-  drawBatteryIcon(111 + xOffset, 2 + yOffset, 75);
+  drawBatteryStatusGlyph(127 + xOffset, 2 + yOffset);
 
   int freqHz = (txActiveMode == 1) ? espNowFreqHz : sconnectFreqHz;
   float pktLoss = (txPktSentCount > 0) ? (1.0f - (float)txPktAckedCount / (float)txPktSentCount) * 100.0f : 0.0f;
@@ -4075,7 +4744,7 @@ void drawTxTelemetry(int yOffset, int xOffset) {
   display.setCursor((128 - w) / 2 + xOffset, 2 + yOffset);
   display.print("TELEMETRY");
   
-  drawBatteryIcon(111 + xOffset, 2 + yOffset, 75);
+  drawBatteryStatusGlyph(127 + xOffset, 2 + yOffset);
 
   display.drawRect(2 + xOffset, 16 + yOffset, 124, 46, SSD1306_WHITE);
 
@@ -4248,23 +4917,17 @@ void stepTimerRingTone() {
   tmRingPhase++;
 }
 
-void enterLightSleep() {
-  // Deep sleep on ESP32-C6 can only wake on GPIO0-7 (the chip's 8-pin RTC/LP
-  // domain — SOC_RTCIO_PIN_COUNT). SYS_CENTRE (21) is outside that range, so a
-  // deep-sleep GPIO wakeup on it silently fails to arm. Light sleep has no such
-  // restriction — the whole GPIO matrix stays powered — so it works on any pin,
-  // at the cost of higher sleep current than true deep sleep.
+void enterDeepSleep() {
+  // Deep sleep powers the CPU and RAM off: the chip resets on wake and setup()
+  // runs again from the top, so unlike the old light-sleep path nothing here has
+  // to restore state afterwards. The earlier board couldn't do this — its power button sat
+  // on GPIO21, outside the C6's wake-capable GPIO0-7 range. POWER_ON is on IO1.
 
-  // ESP-IDF does not support calling esp_light_sleep_start() while the
-  // Wi-Fi/ESP-NOW radio is running — it's explicitly undefined behavior, and
-  // in practice it can hang the call outright instead of ever sleeping. This
-  // sketch keeps the ESP-NOW radio up continuously from setup() onward, so it
-  // has to be torn all the way down before sleeping and rebuilt from scratch
-  // on wake (mirrors what setup() originally did) — that's what was actually
-  // freezing the device right at the shutdown confirm, not on wake.
-  bool wasEspNowActive = espNowInitialized;
-  bool wasWifiEnabled = wifiEnabled;
-  if (wasEspNowActive) {
+  // ESP-IDF treats entering sleep with the radio still running as undefined
+  // behavior (it can hang the call outright), so ESP-NOW and WiFi are torn all
+  // the way down first.
+  dcGatewayShutdown();   // close Discord's websocket properly (no-op if it isn't up) while WiFi still exists
+  if (espNowInitialized) {
     removeTxPeer();
     esp_now_del_peer(ESPNOW_BROADCAST);
     esp_now_unregister_recv_cb();
@@ -4281,73 +4944,44 @@ void enterLightSleep() {
 
   display.ssd1306_command(SSD1306_DISPLAYOFF);
 
-  gpio_wakeup_enable((gpio_num_t)SYS_CENTRE, GPIO_INTR_LOW_LEVEL);
-  esp_sleep_enable_gpio_wakeup();
-  // By default the C6 swaps every GPIO to its "sleep-mode" pad config on
-  // sleep entry — that config has NO pullup, so SYS_CENTRE floats and a press
-  // has to fight noise instead of pulling a firmly-high pin low. Disabling
-  // the sleep-mode swap keeps the awake INPUT_PULLUP active through sleep,
-  // which is what actually makes the wake press reliable.
-  gpio_sleep_sel_dis((gpio_num_t)SYS_CENTRE);
-  esp_light_sleep_start();
-  // ---- execution resumes right here on wake — light sleep does NOT reset the
-  //      chip, so (unlike deep sleep) nothing reruns setup() automatically. ----
-  gpio_wakeup_disable((gpio_num_t)SYS_CENTRE);
-  // gpio_wakeup_enable() armed a LEVEL-triggered (not edge-triggered)
-  // interrupt on this pin — gpio_wakeup_disable() alone may not fully clear
-  // that pending interrupt state at the driver level. Explicitly disable the
-  // GPIO interrupt too, defensively, in case leftover interrupt config here
-  // is what's making later digitalRead(SYS_CENTRE) calls behave as if the
-  // pin were stuck low even though the hardware measures fine.
-  gpio_intr_disable((gpio_num_t)SYS_CENTRE);
+  // Wake fires on a LOW level, so a still-held POWER_ON would wake the chip the
+  // instant it sleeps and "shutdown" would just reboot. Wait (bounded) for release.
+  unsigned long waitStart = millis();
+  while (digitalRead(SYS_CENTRE) == LOW && millis() - waitStart < 5000) delay(10);
+  delay(30);   // let contact bounce settle
 
-  // Bring the radio back up exactly the way it was before sleep.
-  if (wasEspNowActive) {
-    initEspNow();
-  } else if (wasWifiEnabled) {
-    WiFi.mode(WIFI_STA);
-    String pwd = findSavedPwd(lastConnectedSSID);
-    if (lastConnectedSSID.length() > 0 && pwd.length() > 0) {
-      WiFi.begin(lastConnectedSSID.c_str(), pwd.c_str());
-    }
+  // Buzzer MOSFET gate: deep sleep leaves non-RTC pads floating, and a floating
+  // gate can half-turn the MOSFET on. Park it low and latch it through sleep;
+  // setup() releases the hold. The C6 can hold a single pad through deep sleep
+  // (SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP), so gpio_hold_en() alone is enough.
+  noTone(PIN_BUZZER);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  gpio_hold_en((gpio_num_t)PIN_BUZZER);
+
+  // POWER_ON is active-low (button to GND with a pull-up, same as everywhere else in this sketch).
+  // This is the C6's own deep-sleep GPIO wake. With CONFIG_ESP_SLEEP_GPIO_ENABLE_INTERNAL_RESISTORS
+  // (enabled in this core) esp_deep_sleep_start() applies the matching internal pull-up itself, so
+  // nothing is configured by hand. It replaces an EXT1 + hand-set RTC-pull setup that woke the chip
+  // again almost at once with no recognisable wake cause.
+  if (sleepWithTimer) {                       // Balanced mode: also wake by itself for the Discord check
+    esp_sleep_enable_timer_wakeup(BALANCED_CHECK_SEC * 1000000ULL);
+    Serial.printf("[SLEEP] timer wake armed: %u s\n", (unsigned)BALANCED_CHECK_SEC);
+  }
+  esp_err_t e1 = esp_deep_sleep_enable_gpio_wakeup(1ULL << SYS_CENTRE, ESP_GPIO_WAKEUP_GPIO_LOW);
+  Serial.printf("[SLEEP] gpio wake arm = %d (0 = ok) | IO%d level before sleep = %d (1 = idle/high)\n",
+                e1, SYS_CENTRE, digitalRead(SYS_CENTRE));
+  Serial.flush();
+
+  // A wake source that failed to arm would make this a one-way trip that only a
+  // power cycle can undo, so reboot instead of sleeping.
+  if (e1 != ESP_OK) {
+    Serial.println(F("[SLEEP] wake source failed to arm - restarting instead of sleeping"));
+    delay(50);
+    ESP.restart();
   }
 
-  // Re-arm the I2C bus. A light-sleep entry/exit can leave the MCP23017 or
-  // the OLED's I2C state machine mid-transaction (a stray clock edge during
-  // the sleep/wake ramp is enough), which then jams SDA low on the very next
-  // read — that was the cause of the random freezes on the transmit page
-  // (~30 I2C ops per loop, so the jammed bus was always hit there first).
-  Wire.end();
-  Wire.begin(PIN_SDA, PIN_SCL);
-  Wire.setTimeOut(50);
-  mcp.begin_I2C(0x20, &Wire);
-  for (int i = 0; i < 16; i++) mcp.pinMode(i, INPUT_PULLUP);
-
-  // Manually replay a "freshly powered on" experience for parity with a real reset.
-  // drawBootScreen() (clear + redraw + push) runs BEFORE anything blocking, so the
-  // OLED never shows a stale frame — DISPLAYON alone does not clear GDDRAM, so the
-  // last-rendered screen (the Shutdown? confirm) would otherwise flash briefly.
-  isDisplaySleep = false;
-  display.ssd1306_command(SSD1306_DISPLAYON);
-  currentScreen = PAGE_BOOT;
-  bootStartTime = millis();
-  lastActivityTime = millis();
-  drawBootScreen();
-
-  powerBtnPressStart = 0;
-  powerBtnLongPressHandled = false;
-  // The wake press is very likely still physically held right now — require a
-  // full release before the long-press-shutdown logic can arm again.
-  powerBtnWaitingRelease = true;
-
-  playBootTone();
-}
-
-void drawBatteryIcon(int x, int y, int fillPercent) {
-  display.drawRect(x, y, 14, 6, SSD1306_WHITE);
-  display.fillRect(x + 14, y + 2, 2, 2, SSD1306_WHITE);
-  int fillW = (fillPercent * 10) / 100;
-  if(fillW > 0) display.fillRect(x + 2, y + 2, fillW, 2, SSD1306_WHITE);
+  esp_deep_sleep_start();   // never returns
 }
 
 void drawCenteredText(Adafruit_SSD1306 &d, const String &text, int16_t y, uint8_t size, int xOffset) {
@@ -4530,6 +5164,20 @@ void loadSettings() {
   sconnectFreqHz = prefs.getInt("sconnHz",  sconnectFreqHz);
   txDeviceName   = prefs.getString("devName", txDeviceName);
   manageWifi     = prefs.getBool("manageWifi", false);
+  displaySleepSec = constrain(prefs.getInt("sleepSec", 10), SLEEP_SEC_MIN, SLEEP_SEC_MAX);
+  powerMode = (prefs.getInt("pwrMode", POWER_FULL) == POWER_BALANCED) ? POWER_BALANCED : POWER_FULL;
+  prefs.end();
+}
+
+void savePowerMode(int mode) {
+  prefs.begin("settings", false);
+  prefs.putInt("pwrMode", mode);
+  prefs.end();
+}
+
+void saveSleepSec(int sec) {
+  prefs.begin("settings", false);
+  prefs.putInt("sleepSec", sec);
   prefs.end();
 }
 
@@ -4553,8 +5201,77 @@ void saveFreqSetting(int target, int hz) {
   prefs.end();
 }
 
+// Timezone + the system's own (hourly) SNTP client, pointed at the trusted servers.
+void ntpConfigureTime() {
+  configTime(gmtOffset_sec, daylightOffset_sec, NTP_SERVERS[0], NTP_SERVERS[1], NTP_SERVERS[2]);
+}
+
+// One direct SNTP exchange with `host`. Sets the clock and returns true on a sane reply. Blocks for the
+// DNS lookup plus up to `timeoutMs` -- call from a task, never the UI loop.
+bool ntpQuery(const char* host, uint32_t timeoutMs) {
+  IPAddress ip;
+  if (!WiFi.hostByName(host, ip)) return false;
+
+  WiFiUDP udp;
+  if (!udp.begin(20000 + (esp_random() % 10000))) return false;
+  uint8_t pkt[48] = {0};
+  pkt[0] = 0x1B;                                   // LI 0, version 3, mode 3 (client)
+  uint32_t t0 = millis();
+  udp.beginPacket(ip, 123);
+  udp.write(pkt, 48);
+  udp.endPacket();
+
+  while (udp.parsePacket() < 48) {
+    if (millis() - t0 > timeoutMs) { udp.stop(); return false; }
+    delay(5);
+  }
+  uint32_t rtt = millis() - t0;
+  udp.read(pkt, 48);
+  udp.stop();
+
+  uint8_t mode = pkt[0] & 7, stratum = pkt[1];
+  if (mode != 4 || stratum == 0 || stratum > 15) return false;   // not a real server answer (e.g. kiss-o'-death)
+  uint32_t secs = ((uint32_t)pkt[40] << 24) | ((uint32_t)pkt[41] << 16) | ((uint32_t)pkt[42] << 8) | pkt[43];
+  uint32_t frac = ((uint32_t)pkt[44] << 24) | ((uint32_t)pkt[45] << 16) | ((uint32_t)pkt[46] << 8) | pkt[47];
+  if (secs < 2208988800UL) return false;
+  time_t unixSecs = (time_t)(secs - 2208988800UL);
+  if (unixSecs < 1735689600) return false;                       // before 2025-01-01: garbage
+
+  uint64_t us = ((uint64_t)frac * 1000000ULL) >> 32;
+  us += (uint64_t)(rtt / 2) * 1000ULL;                           // the reply spent about half the round trip in flight
+  struct timeval tv;
+  tv.tv_sec  = unixSecs + (time_t)(us / 1000000ULL);
+  tv.tv_usec = (suseconds_t)(us % 1000000ULL);
+  settimeofday(&tv, nullptr);
+  Serial.printf("[NTP] synced from %s in %u ms\n", host, (unsigned)rtt);
+  return true;
+}
+
+// Walks the server list (800 ms per answer) until one replies. True once the clock is set.
+bool ntpSyncNow() {
+  for (int i = 0; i < NTP_SERVER_COUNT; i++) {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    if (ntpQuery(NTP_SERVERS[i], 800)) return true;
+  }
+  return false;
+}
+
+static volatile bool ntpTaskRunning = false;
+
+void ntpTask(void *p) {
+  for (int round = 0; round < 4; round++) {        // DNS may not be ready right at connect: try again a few times
+    if (ntpSyncNow()) break;
+    vTaskDelay(pdMS_TO_TICKS(1500));
+  }
+  ntpTaskRunning = false;
+  vTaskDelete(NULL);
+}
+
 void syncTimeWithNTP() {
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+  ntpConfigureTime();                              // timezone first, so the clock reads local time the moment it's set
+  if (ntpTaskRunning) return;
+  ntpTaskRunning = true;
+  if (xTaskCreate(ntpTask, "NTP", 5120, NULL, 1, NULL) != pdPASS) ntpTaskRunning = false;
 }
 
 // =============================================================================
@@ -4597,6 +5314,161 @@ void startConnectivityPinger() {
 }
 
 // =============================================================================
+// AI CHATBOT — transcript + Groq call
+// =============================================================================
+// The SSD1306 font is a 7-bit glyph table, so any UTF-8 the model emits (it
+// likes non-breaking hyphens and curly quotes) would render as garbage. Fold
+// the common punctuation down to ASCII and drop anything else non-Latin.
+String aiToAscii(const String &in) {
+  String out;
+  out.reserve(in.length());
+
+  unsigned int i = 0;
+  while (i < in.length()) {
+    uint8_t c = (uint8_t)in[i];
+
+    if (c < 0x80) {
+      if (c == '\n' || c == '\r' || c == '\t') out += ' ';
+      else if (c >= 32 && c < 127)             out += (char)c;
+      i++;
+      continue;
+    }
+
+    // Decode just enough UTF-8 to identify the codepoint, then map or drop it.
+    uint32_t cp = 0; int len = 1;
+    if      ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+    for (int k = 1; k < len && (i + k) < in.length(); k++) cp = (cp << 6) | ((uint8_t)in[i + k] & 0x3F);
+
+    if      (cp == 0x2018 || cp == 0x2019 || cp == 0x2032) out += '\'';
+    else if (cp == 0x201C || cp == 0x201D)                 out += '"';
+    else if (cp >= 0x2010 && cp <= 0x2015)                 out += '-';
+    else if (cp == 0x00A0 || cp == 0x2007 || cp == 0x202F) out += ' ';
+    else if (cp == 0x2026)                                 out += "...";
+    // anything else (emoji, CJK, symbols) has no glyph — drop it
+
+    i += len;
+  }
+
+  out.trim();
+  return out;
+}
+
+void aiAppendMsg(bool fromUser, const String &text) {
+  if (aiMsgCount >= AI_MAX_MSGS) {
+    for (int i = 1; i < AI_MAX_MSGS; i++) aiMsgs[i - 1] = aiMsgs[i];
+    aiMsgCount = AI_MAX_MSGS - 1;
+  }
+  aiMsgs[aiMsgCount].fromUser = fromUser;
+  aiMsgs[aiMsgCount].text     = text;
+  aiMsgCount++;
+
+  // Jump to the newest line, matching how every chat app behaves.
+  aiScroll = max(0, aiRenderChat(0, false) - AI_VIEW_H);
+}
+
+String aiCallGroq(const String &body) {
+  if (WiFi.status() != WL_CONNECTED) return "[No WiFi]";
+
+  WiFiClientSecure client;
+  client.setInsecure();          // no cert bundle on device; TLS without pinning
+  client.setTimeout(20000);
+
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(20000);
+  if (!http.begin(client, "https://api.groq.com/openai/v1/chat/completions")) return "[Connect failed]";
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", String("Bearer ") + GROQ_API_KEY);
+
+  int code = http.POST(body);
+  String out;
+
+  if (code == 200) {
+    // Only the reply text is needed — the filter keeps the rest of the payload
+    // (usage stats, tool traces, logprobs) from ever being allocated.
+    JsonDocument filter;
+    filter["choices"][0]["message"]["content"] = true;
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, http.getStream(),
+                                               DeserializationOption::Filter(filter));
+    if (err) {
+      out = "[Bad response]";
+    } else {
+      const char* c = doc["choices"][0]["message"]["content"];
+      out = (c && *c) ? String(c) : String("[Empty reply]");
+    }
+  } else if (code > 0) {
+    out = "[HTTP " + String(code) + "]";
+  } else {
+    out = "[Network error]";
+  }
+
+  http.end();
+  return aiToAscii(out);
+}
+
+void aiChatTask(void *p) {
+  for (;;) {
+    if (aiRequestPending) {
+      aiRequestPending = false;
+      String reply = aiCallGroq(aiPendingBody);
+      aiPendingBody = "";
+      aiReplyText   = reply;
+      aiReplyReady  = true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+void aiStartTask() {
+  if (aiTaskStarted) return;
+  aiTaskStarted = true;
+  // TLS handshake is stack-hungry — 4096 (what the pinger uses for plain HTTP)
+  // overflows here.
+  xTaskCreate(aiChatTask, "AiChat", 12288, NULL, 1, NULL);
+}
+
+void aiSendMessage() {
+  if (aiBusy || aiInputText.length() == 0) return;
+
+  aiAppendMsg(true, aiInputText);
+  aiInputText = "";
+
+  // Body is built here, on the UI thread, so the network task never touches
+  // aiMsgs — that keeps the transcript single-writer and mutex-free.
+  JsonDocument doc;
+  doc["model"]       = GROQ_MODEL;
+  doc["max_tokens"]  = 200;
+  doc["temperature"] = 0.7;
+
+  JsonArray msgs = doc["messages"].to<JsonArray>();
+  JsonObject sys = msgs.add<JsonObject>();
+  sys["role"]    = "system";
+  sys["content"] = "You are a helpful assistant answering on a 128x64 pixel OLED "
+                   "handheld. Keep every reply under 40 words. Use plain ASCII only: "
+                   "no markdown, no emoji, no curly quotes or long dashes.";
+
+  int start = max(0, aiMsgCount - AI_CTX_MSGS);
+  for (int i = start; i < aiMsgCount; i++) {
+    JsonObject m = msgs.add<JsonObject>();
+    m["role"]    = aiMsgs[i].fromUser ? "user" : "assistant";
+    m["content"] = aiMsgs[i].text;
+  }
+
+  aiPendingBody = "";
+  serializeJson(doc, aiPendingBody);
+
+  aiBusy = true;
+  aiStartTask();
+  aiRequestPending = true;
+  aiFocus = 1;
+}
+
+// =============================================================================
 // WiFi BACKGROUND AUTO-CONNECT TASK
 // =============================================================================
 void wifiBackgroundTask(void *p) {
@@ -4619,7 +5491,7 @@ void wifiBackgroundTask(void *p) {
         currentScreen <= SCREEN_WIFI_FORGET_CONFIRM) continue;
 
     if (WiFi.getMode() != WIFI_STA) {
-      WiFi.mode(WIFI_STA);
+      wifiStaOn();
       vTaskDelay(pdMS_TO_TICKS(100));
     }
 

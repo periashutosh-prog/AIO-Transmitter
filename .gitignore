@@ -12,3 +12,12 @@ Thumbs.db
 
 # Arduino IDE / Claude project metadata
 .claude/
+
+# Receiver board sketch — build artifacts (also covered by the generic
+# build/ and extension rules above; kept explicit here for clarity)
+Receiver/build/
+Receiver_Powerboard/build/
+
+# API keys / tokens — the *.example.h files are the committed templates, the real ones stay local
+ai_config.h
+discord_config.h

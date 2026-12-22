@@ -40,61 +40,53 @@ Page 14 --> Connection Failed
 
 \*Bold indicates that the pin is directly wired to ESP32 GPIO.
 
+ANALOG\_1\_UP GPA7
 
+ANALOG\_1\_DOWN GPA6
 
-ANALOG\_1\_UP GPB3
+DPAD\_1\_UP GPA4
 
-ANALOG\_1\_DOWN GPA7
+DPAD\_1\_DOWN GPA2
 
+DPAD\_1\_LEFT GPA5
 
-
-DPAD\_1\_UP GPA0
-
-DPAD\_1\_DOWN GPA4
-
-DPAD\_1\_LEFT GPB6
 DPAD\_1\_RIGHT GPA1
 
-DPAD\_1\_CENTER GPA2
-
-
+DPAD\_1\_CENTER GPA3
 
 DPAD\_2\_UP GPB0
 
-DPAD\_2\_DOWN GPB5
+DPAD\_2\_DOWN GPB2
 
-DPAD\_2\_LEFT GPB7
-DPAD\_2\_RIGHT GPB1
+DPAD\_2\_LEFT GPA0
 
-DPAD\_2\_CENTER GPB2
+DPAD\_2\_RIGHT GPB3
 
+DPAD\_2\_CENTER GPB1
 
+ANALOG\_2\_UP GPB4
 
-ANALOG\_2\_UP GPA6
+ANALOG\_2\_DOWN GPB5
 
-ANALOG\_2\_DOWN GPB4
+SYS\_LEFT GPB6
 
+**SYS\_CENTRE IO1 OF ESP32-C6**
 
+SYS\_RIGHT GPB7
 
-SYS\_LEFT GPA5
-**SYS\_CENTRE D3 OF XIAO C6**
-SYS\_RIGHT GPA3
+IO2 --> Battery voltage divider
 
+IO6 --> 5V USB sense
 
+IO23 --> Buzzer
 
-D0 --> BATTERY VOLTAGE DIVIDER
+IO4 --> SDA
 
-D1 --> 5V USB Sense
+IO5 --> SCL
 
-D2 --> Buzzer
+IO17 --> INTA (MCP23017 Interrupts)
 
-D4 --> SDA
-
-D5 --> SCL
-
-D7 --> INTA (MCP23017 Interrupts)
-
-D8 --> INTB (MCP23017 Interrupts)
+IO19 --> INTB (MCP23017 Interrupts)
 
 ##### Navigation:
 
@@ -103,7 +95,7 @@ Navigation in the User Interface is based on the left DPAD (DPAD\_1) and should 
 * #### Screen Logic
 
 At the start of the void setup() quickly initialise the I2C and the display and show the boot screen, after that initialise the MCP23017 and other accessories.
-After booting, clear the boot screen and display the Page 2 which has 3 options for the user to choose Transmitter, Applications and Settings. And there will be a top status bar for WiFi Bluetooth and ESPNOW (E) at the right of the status bar  there will be a battery icon which is based on the ADC Reading of the D0 pin. I want it to average the ADC reading 1000 times and then the processed output 10 times to give the perfect reading. WiFi and Bluetooth and some part of ESP\_NOW will be managed by the Radio app in the Applications screen (Check StrawberryOS for reference on Radio Application Note: UI in the AIO Transmitter will differ from StrawberryOS). In the Page 2 upon clicking the Applications, the Page 2 should clear and it should open the Applications Page. But if Transmitter is clicked open the Transmitter page which again has 3 options, (including the back button on the top right <--) (Back button in this page should take you back to Page 2) ESP\_NOW and SMART\_CONNECT are two linked but different protocols. ESP\_NOW especially in my case is truly connection free. First, let me explain for the ESP\_NOW communication protocol. After user presses the ESP\_NOW take him to the Scanning page in which the bottom loader should rotate in loops. The receiver will advertise his name with a struct with 3 things, an int, and two sentences. int 1 or 2 is for the ESP\_NOW or the Smart\_Connect. 1 is ESP\_NOW and 2 is Smart\_Connect. AIO-Transmitter reads all the advertised packets (mostly unique ones not try to read duplicate packets and stuck in an infinite loop). In the advertised packets if the int matches the user preference, in this case ESP\_NOW store it temporarily and scan the air till 6 seconds or all the packets are scanned. Now with the scan results go to the Search Results page in which show the Sentence one which is it's MAC Adress and sentence 2 which is receiver's short name. Back button in this page should take you to Page 2. In the top right corner, E is for ESP\_NOW and S is for Smart Connect. Now, in the Search Results page, let user go through the results in the focus navigation manner and if too many results are there use a scrolling algorithm to scroll through the results. When the user selects his preference take him to the Pairing Page. In the Pairing page back button takes you to the Scanning page and re-scan again and everywhere I want the Focus Nav to apply for the <-- button too. Anyways for the pairing logic for ESP\_NOW first the Transmitter sends a packet about itself like the mac address and its name AIO-Transmitter and then the receiver sends an acknowledgement, if no ACK then re-transmit till 3 times then throw an error (Page 14) for 5 seconds then come back to the Page 2. If ACK is received then wait till 10 seconds for the Receiver to send a Connection Ok! kinda packet (not exactly connection ok!, but you handle the machine language). Then take user to Connected! and every packet should have an int at top even if its receiver or transmitter so both devices can easily identify what the other device trying to tell, like lets say Transmitter sent the Connection?? packet and Receiver parses that expecting its the Command packet that shouldn't be the case. So Connection?? has int 1 (example) then the receiver reads that and processes and sends Connection Ok! (ID 1 example dont use same until I approve in the implementation plan) then after this Connection Ok! Transmitter uses ID xyz and transmits the commands. 
+After booting, clear the boot screen and display the Page 2 which has 3 options for the user to choose Transmitter, Applications and Settings. And there will be a top status bar for WiFi Bluetooth and ESPNOW (E) at the right of the status bar  there will be a battery icon which is based on the ADC Reading of the IO2 pin. I want it to average the ADC reading 1000 times and then the processed output 10 times to give the perfect reading. WiFi and Bluetooth and some part of ESP\_NOW will be managed by the Radio app in the Applications screen (Check StrawberryOS for reference on Radio Application Note: UI in the AIO Transmitter will differ from StrawberryOS). In the Page 2 upon clicking the Applications, the Page 2 should clear and it should open the Applications Page. But if Transmitter is clicked open the Transmitter page which again has 3 options, (including the back button on the top right <--) (Back button in this page should take you back to Page 2) ESP\_NOW and SMART\_CONNECT are two linked but different protocols. ESP\_NOW especially in my case is truly connection free. First, let me explain for the ESP\_NOW communication protocol. After user presses the ESP\_NOW take him to the Scanning page in which the bottom loader should rotate in loops. The receiver will advertise his name with a struct with 3 things, an int, and two sentences. int 1 or 2 is for the ESP\_NOW or the Smart\_Connect. 1 is ESP\_NOW and 2 is Smart\_Connect. AIO-Transmitter reads all the advertised packets (mostly unique ones not try to read duplicate packets and stuck in an infinite loop). In the advertised packets if the int matches the user preference, in this case ESP\_NOW store it temporarily and scan the air till 6 seconds or all the packets are scanned. Now with the scan results go to the Search Results page in which show the Sentence one which is it's MAC Adress and sentence 2 which is receiver's short name. Back button in this page should take you to Page 2. In the top right corner, E is for ESP\_NOW and S is for Smart Connect. Now, in the Search Results page, let user go through the results in the focus navigation manner and if too many results are there use a scrolling algorithm to scroll through the results. When the user selects his preference take him to the Pairing Page. In the Pairing page back button takes you to the Scanning page and re-scan again and everywhere I want the Focus Nav to apply for the <-- button too. Anyways for the pairing logic for ESP\_NOW first the Transmitter sends a packet about itself like the mac address and its name AIO-Transmitter and then the receiver sends an acknowledgement, if no ACK then re-transmit till 3 times then throw an error (Page 14) for 5 seconds then come back to the Page 2. If ACK is received then wait till 10 seconds for the Receiver to send a Connection Ok! kinda packet (not exactly connection ok!, but you handle the machine language). Then take user to Connected! and every packet should have an int at top even if its receiver or transmitter so both devices can easily identify what the other device trying to tell, like lets say Transmitter sent the Connection?? packet and Receiver parses that expecting its the Command packet that shouldn't be the case. So Connection?? has int 1 (example) then the receiver reads that and processes and sends Connection Ok! (ID 1 example dont use same until I approve in the implementation plan) then after this Connection Ok! Transmitter uses ID xyz and transmits the commands. 
 
 
 Wait in Connected! for 5 seconds then head to control panel. Here is where the actual transmission starts, under the transmission ID int, send an extremely light packet that contains bit values of the 10 DPAD buttons and 2 analog values 0-100. I did not develop the UI for settings yet, that is gonna have the frequency of transmission 10Hz 20Hz or extremely fast 50Hz. 
